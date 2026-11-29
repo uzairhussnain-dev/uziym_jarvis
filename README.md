@@ -1,4 +1,9 @@
-# JARVIS on Ubuntu (jarvise + Groq)
+# Uziym: Fatima, your Jarvis (jarvise + Groq, Ubuntu)
+
+**Uziym** is the app; **Fatima** is the assistant. She greets you with *"Hello, I am Fatima, your Jarvis."* and wakes on **"Hey Fatima"**. Names, greeting and wake words are set in `jarvis.conf` (`APP_NAME`, `ASSISTANT_NAME`, `GREETING`, `WAKE_NAMES`, `WAKE_HEY_JARVIS`).
+
+**How "Hey Fatima" works:** there's no ready-made wake-word model for it. While idle, short spoken phrases are transcribed **locally** (faster-whisper `tiny.en`; nothing is sent online), and she wakes when a phrase **starts** with her name ("Hey/Hi/OK Fatima…", "Fatima, …"). If she hears just her name, a soft ding plays and she listens. "Hey Fatima, what's the time?" in one breath is answered directly. "My friend Fatima is coming" (name mid-sentence) is ignored. The old "hey jarvis" detector is off by default (`WAKE_HEY_JARVIS=0`) because it mis-fires on "hey Fatima". `WAKE_DEBUG=1` prints what the name spotter hears.
+
 
 A voice assistant. Your speech is turned into text on this laptop (faster-whisper). The text goes to **Groq** (groq.com, *not* xAI/Grok) for the answer. The reply is spoken on this laptop (Kokoro, falling back to espeak-ng).
 

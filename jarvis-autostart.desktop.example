@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=JARVIS
-Comment=Start Jarvis minimized at login (say "Hey Jarvis")
+Name=Uziym
+Comment=Fatima, your voice assistant — say "Hey Fatima"
 Exec=~/jarvis/start-jarvis.sh --gui --minimized
 Icon=audio-input-microphone
 Terminal=false

@@ -175,7 +175,7 @@ class App:
         J.PTT.listeners.append(self._on_ptt)
         J.reminders.LISTENERS.append(lambda text: self.q.put(("sys", text)))
 
-        root.title("J.A.R.V.I.S")
+        root.title(J.APP_NAME)
         root.geometry("760x640")
         root.minsize(560, 460)
         root.configure(bg=BG)
@@ -187,8 +187,10 @@ class App:
         self.orb.pack(side="left")
         titles = tk.Frame(head, bg=BG)
         titles.pack(side="left", padx=14)
-        tk.Label(titles, text="J.A.R.V.I.S", fg=TEXT, bg=BG,
+        tk.Label(titles, text=".".join(J.APP_NAME.upper()), fg=TEXT, bg=BG,
                  font=("Noto Sans", 20, "bold")).pack(anchor="w")
+        tk.Label(titles, text=f"{J.ASSISTANT_NAME} · your Jarvis", fg=MUTED, bg=BG,
+                 font=("Noto Sans", 10)).pack(anchor="w")
         self.status = tk.Label(titles, text="Starting…", fg=MUTED, bg=BG, font=FONT)
         self.status.pack(anchor="w")
         self.meter = tk.Canvas(head, width=120, height=10, bg=PANEL, highlightthickness=0)
@@ -240,7 +242,7 @@ class App:
         self.speak_var = tk.BooleanVar(value=True)
         J.WAKE_STATE["enabled"] = WAKE_DEFAULT
         self.conv_var = tk.BooleanVar(value=J.FOLLOW["enabled"])
-        for text, var, cmd in [("Wake word “Hey Jarvis”", self.wake_var, self._wake_toggle),
+        for text, var, cmd in [(f"Wake word “Hey {J.ASSISTANT_NAME}”", self.wake_var, self._wake_toggle),
                                ("Conversation mode", self.conv_var, self._conv_toggle),
                                ("Speak typed answers", self.speak_var, None)]:
             tk.Checkbutton(opt, text=text, variable=var, command=cmd, bg=BG, fg=MUTED,
@@ -258,7 +260,7 @@ class App:
         root.bind("<Escape>", lambda e: self.engine.stop_speaking())
         root.protocol("WM_DELETE_WINDOW", self.quit)
 
-        self.add("sys", "Starting Jarvis… the first launch can take up to a minute.")
+        self.add("sys", f"Starting {J.APP_NAME}… the first launch can take up to a minute.")
         self.engine.start()
         self.entry.focus_set()
         self.tick()
@@ -270,7 +272,7 @@ class App:
         if who == "sys":
             self.chat.insert("end", text + "\n", "sys")
         else:
-            self.chat.insert("end", ("You" if who == "user" else "Jarvis") + "\n",
+            self.chat.insert("end", ("You" if who == "user" else J.ASSISTANT_NAME) + "\n",
                              "you_l" if who == "user" else "jar_l")
             tag = "you" if who == "user" else "jar"
             if URDU_RX.search(text):
@@ -327,15 +329,17 @@ class App:
                         self.transcribing_until = 0
                 elif kind == "ready":
                     self.state = "Ready"
-                    hint = "Say “Hey Jarvis”, click Talk (F2), or type below." if self.engine.pipeline \
+                    hint = f"Say “Hey {J.ASSISTANT_NAME}”, click Talk (F2), or type below." if self.engine.pipeline \
                         else "Type your question below."
                     self.add("sys", "Ready. " + hint)
+                    if self.engine.pipeline and J.GREETING:
+                        self.add("jarvis", J.GREETING)
                 elif kind == "error":
                     self.state = "Error"
                     self.add("sys", data)
                 elif kind == "confirm":
                     msg, risk, box = data
-                    box["ok"] = messagebox.askyesno("Jarvis needs permission",
+                    box["ok"] = messagebox.askyesno(f"{J.ASSISTANT_NAME} needs permission",
                                                     f"{msg}\n\nRisk: {str(risk).upper()}. Allow?",
                                                     icon="warning", parent=self.root)
                     box["ev"].set()
@@ -394,8 +398,8 @@ def main():
     root = tk.Tk()
     if not J.acquire_instance_lock():
         root.withdraw()
-        messagebox.showinfo("Jarvis is already running",
-                            "Jarvis is already running (it starts automatically at login).\n\n"
+        messagebox.showinfo(f"{J.APP_NAME} is already running",
+                            f"{J.APP_NAME} ({J.ASSISTANT_NAME}) is already running (it starts at login).\n\n"
                             "Find its window in the dock or with Alt+Tab.")
         os._exit(0)
     J.reminders.start()
@@ -410,7 +414,7 @@ def main():
         (HOME / "data").mkdir(exist_ok=True)
         (HOME / "data" / "gui-crash.log").write_text(err)
         root.withdraw()
-        messagebox.showerror("Jarvis failed to start",
+        messagebox.showerror(f"{J.APP_NAME} failed to start",
                              err.strip().splitlines()[-1] + "\n\nDetails: ~/jarvis/data/gui-crash.log")
         os._exit(1)
     root.mainloop()

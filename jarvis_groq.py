@@ -59,6 +59,22 @@ def _prompt_way():
 
 jmain.prompt_way = _prompt_way
 
+# ---------------------------------------------------------------- persona / names
+ASSISTANT_NAME = os.environ.get("ASSISTANT_NAME", "Fatima").strip()
+APP_NAME = os.environ.get("APP_NAME", "Uziym").strip()
+GREETING = os.environ.get("GREETING", f"Hello, I am {ASSISTANT_NAME}, your Jarvis.").strip()
+# names that wake her (besides "hey jarvis"), e.g. WAKE_NAMES=fatima
+WAKE_NAMES = [n.strip().lower() for n in os.environ.get("WAKE_NAMES", ASSISTANT_NAME).split(",") if n.strip()]
+import re as _re_mod  # noqa: E402
+_NAMES_RX = "|".join(["jarvis"] + [_re_mod.escape(n) for n in WAKE_NAMES])
+NAME_PREFIX_RX = _re_mod.compile(rf"^\s*(?:(?:hey|hi|hello|ok(?:ay)?),?\s+)?(?:{_NAMES_RX})\b[\s,.!]*", _re_mod.I)
+
+import brain.prompt_builder as _pb  # noqa: E402
+_pb.SYSTEM_PROMPT = _pb.SYSTEM_PROMPT.replace(
+    "You are JARVIS, a helpful AI assistant.",
+    f"You are {ASSISTANT_NAME}, the user's friendly female AI voice assistant - their personal "
+    f"'Jarvis' (the app is called {APP_NAME}). If asked your name, say you are {ASSISTANT_NAME}.")
+
 # ---------------------------------------------------------------- Groq provider fixes
 # jarvise describes tools in the prompt and expects text like
 #   Action: tool_name: {"param": "value"}
@@ -219,8 +235,12 @@ def _get_time(args):
     if q and not tzname:
         return f"Unknown timezone/place '{q}'. Use an IANA name like Asia/Kolkata."
     now = _dt.now(_ZI(tzname)) if tzname else _dt.now().astimezone()
-    label = tzname or f"local time, {now.tzname()}"
-    return f"{now.strftime('%I:%M %p, %A %d %B %Y')} ({label}, UTC{now.strftime('%z')[:3]}:{now.strftime('%z')[3:]})"
+    clock = now.strftime("%I:%M %p").lstrip("0")
+    day = now.strftime("%A, %d %B").replace(" 0", " ")
+    if not tzname:
+        return f"It's {clock} on {day}."
+    place = tzname.split("/")[-1].replace("_", " ")
+    return f"In {place} it's {clock} on {day} (UTC{now.strftime('%z')[:3]}:{now.strftime('%z')[3:]})."
 
 
 _orig_registry = _btools.create_tools_registry
@@ -249,7 +269,7 @@ _orig_route = _router.CommandRouter.route
 
 
 def _route(self, user_input):
-    raw = _re.sub(r"^(?:hey,?\s+)?jarvis[,\s]*", "", user_input.strip(), flags=_re.I)
+    raw = NAME_PREFIX_RX.sub("", user_input.strip())
     hit = reminders.match_direct(raw) or pc_control.match_direct(user_input)
     if hit:
         _log.info(f"PC control (direct): {hit[0]} {hit[1]}")
@@ -334,9 +354,9 @@ SPEECH = {"until": 0.0, "pending": 0}   # playback end time / replies still bein
 # follow-up (no wake word needed). "thanks" / "that's all" ends the conversation.
 FOLLOW = {"enabled": os.environ.get("CONVERSATION_MODE", "1") == "1",
           "voice_turn": 0.0, "pending": False}
-_END_RX = _re.compile(r"^(?:ok(?:ay)?,?\s*)?(?:thanks?(?: you)?|thank you(?: jarvis)?|that'?s all|that is all|"
+_END_RX = _re.compile(r"^(?:ok(?:ay)?,?\s*)?(?:thanks?(?: you)?|thank you(?: jarvis| fatima)?|that'?s all|that is all|"
                       r"bye|goodbye|stop|nothing|no thanks|never ?mind|shukriya|شکریہ|بس|خدا حافظ|اللہ حافظ)"
-                      r"[\s.!,]*(?:jarvis)?[\s.!]*$", _re.I)
+                      r"[\s.!,]*(?:jarvis|fatima)?[\s.!]*$", _re.I)
 
 
 def speaking():
@@ -350,8 +370,13 @@ if not TEXT_ONLY:
 
     def _kh_start(self):
         PTT.handler = self
+        names = " / ".join(f"“hey {n}”" for n in WAKE_NAMES + (
+            ["jarvis"] if not WAKE_NAMES or os.environ.get("WAKE_HEY_JARVIS", "0") == "1" else []))
         print(f"{CYAN}Voice ready: press ENTER on an empty line to talk, ENTER again to stop."
-              f"{' Or say “hey jarvis”.' if WAKE else ''}{RESET}")
+              f"{' Or say ' + names + '.' if WAKE else ''}{RESET}")
+        pipe = getattr(self._on_press_callback, "__self__", None)
+        if GREETING and pipe is not None and os.environ.get("GREET_ON_START", "1") == "1":
+            pipe.speak_streaming(GREETING)
 
     def _kh_stop(self):
         PTT.handler = None
@@ -634,7 +659,7 @@ if not TEXT_ONLY:
                     d = d_ur
             segs = [s for s in d.get("segments", []) if s.get("no_speech_prob", 0) < 0.6]
             text = " ".join(s.get("text", "").strip() for s in segs).strip()
-            text = _re.sub(r"^\s*hey,?\s+jarvis[\s,.!]*", "", text, flags=_re.I).strip()
+            text = NAME_PREFIX_RX.sub("", text).strip()
             plain = _re.sub(r"[^\w\s']", "", text).strip().lower()
             if not plain or plain in _HALLU:
                 _log.info(f"Ignored non-speech / hallucination: {text!r}")
@@ -687,33 +712,131 @@ def _wake_loop():
         return
     vad = webrtcvad.Vad(2)
     CH = 1280  # 80 ms @ 16 kHz
-    state = {"armed_at": 0.0, "last_voice": 0.0, "cooldown": 0.0, "noise": 0.02, "heard": False, "wait": 5.0}
+    state = {"armed_at": 0.0, "last_voice": 0.0, "cooldown": 0.0, "noise": 0.02, "heard": False,
+             "wait": 5.0, "ignore_until": 0.0}
     debug = os.environ.get("WAKE_DEBUG", "0") == "1"
+    spotter = None
+    if WAKE_NAMES:
+        try:
+            spotter = _NameSpotter(WAKE_NAMES, state, debug)
+        except Exception as e:
+            print(f"“Hey {WAKE_NAMES[0]}” disabled ({e}); “hey jarvis” still works", flush=True)
     while PTT.handler is None:
         time.sleep(0.2)
     try:
-        _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug)
+        _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug, spotter)
     except Exception as e:
         print(f"\n⚠️  Wake word stopped: {type(e).__name__}: {e}  (Enter push-to-talk still works)",
               flush=True)
 
 
-def _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug):
+class _NameSpotter:
+    """'Hey Fatima' detection: short spoken phrases are transcribed LOCALLY (faster-whisper
+    tiny.en, nothing leaves the laptop); if a phrase STARTS with the name she wakes.
+    'Hey Fatima, what time is it?' in one breath is answered directly."""
+    FILLERS = {"hey", "hi", "hello", "ok", "okay", "ay", "ae", "a", "oh", "yo", "hay", "he", "hei"}
+
+    def __init__(self, names, state, debug=False):
+        import queue
+        from faster_whisper import WhisperModel
+        self.names, self.state, self.debug = names, state, debug
+        self.model = WhisperModel(os.environ.get("NAME_WAKE_MODEL", "tiny.en"), device="cpu",
+                                  compute_type="int8", cpu_threads=2)
+        self.q = queue.Queue(maxsize=2)
+        threading.Thread(target=self._run, daemon=True, name="name-spotter").start()
+
+    def offer(self, pcm_int16):
+        try:
+            self.q.put_nowait(pcm_int16)
+        except Exception:
+            pass                                   # busy: skip this phrase
+
+    def _name_at_start(self, text):
+        import difflib
+        words = _re.findall(r"[A-Za-z']+", text.lower())
+        for i, w in enumerate(words[:3]):
+            if w in self.FILLERS:
+                continue
+            if any(difflib.SequenceMatcher(None, w, n).ratio() >= 0.75 for n in self.names):
+                return i, words
+            return None, words                     # first real word isn't the name
+        return None, words
+
+    def _run(self):
+        import numpy as np
+        while True:
+            pcm = self.q.get()
+            if PTT.recording or speaking() or not WAKE_STATE["enabled"]:
+                continue
+            audio = pcm.astype(np.float32) / 32768.0
+            try:
+                segs, _ = self.model.transcribe(audio, language="en", beam_size=1,
+                                                condition_on_previous_text=False, vad_filter=False)
+                text = " ".join(s.text for s in segs).strip()
+            except Exception:
+                continue
+            idx, words = self._name_at_start(text)
+            if self.debug:
+                print(f"{DIM}[name] heard {text!r} -> {'WAKE' if idx is not None else 'no'}{RESET}", flush=True)
+            if idx is None or PTT.recording or speaking():
+                continue
+            rest = words[idx + 1:]
+            if len(rest) >= 2:
+                self._one_breath(audio)
+            else:
+                self._wake()
+
+    def _wake(self):
+        snd = "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga"
+        player = shutil.which("paplay")
+        if player and os.path.exists(snd):
+            subprocess.Popen([player, snd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        now = time.time()
+        if PTT.press(f"hey {self.names[0]}"):
+            # ignore the ding itself; then wait for the user to start talking
+            self.state.update(armed_at=now + 0.4, last_voice=now + 0.4, heard=False,
+                              ignore_until=now + 0.4,
+                              wait=float(os.environ.get("WAKE_WAIT_SECONDS", "5")))
+
+    def _one_breath(self, audio):
+        """Name + command in one phrase: transcribe it properly (Groq/accurate) and answer."""
+        pipe = getattr(PTT.handler._on_press_callback, "__self__", None) if PTT.handler else None
+        if pipe is None or not getattr(pipe, "_on_transcription", None):
+            return self._wake()
+        print(f"\n{CYAN}🎙  Heard “hey {self.names[0]}” + command{RESET}", flush=True)
+        PTT._emit("processing")
+        text, conf = pipe._stt.transcribe(audio, sample_rate=16000)     # Groq STT (patched)
+        text = NAME_PREFIX_RX.sub("", text or "").strip()
+        if text:
+            threading.Thread(target=pipe._on_transcription, args=(text, conf or 0.9), daemon=True).start()
+        else:
+            PTT._emit("cancelled")
+
+
+def _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug, spotter=None):
+    from collections import deque
     with sd.InputStream(samplerate=16000, channels=1, dtype="int16", blocksize=CH) as st:
         WAKE_STATE["running"] = True
-        print(f"{DIM}👂 Wake word listening (threshold {thresh}){RESET}", flush=True)
+        words = ([f"“hey {spotter.names[0]}”"] if spotter else []) + \
+            (["“hey jarvis”"] if not spotter or os.environ.get("WAKE_HEY_JARVIS", "0") == "1" else [])
+        print(f"{DIM}👂 Wake word listening ({' + '.join(words)}){RESET}", flush=True)
         last_dbg = 0.0
+        pre, seg, seg_quiet = deque(maxlen=4), None, 0     # phrase segmenter for the name spotter
         while True:
             pcm, _ = st.read(CH)
             pcm = pcm[:, 0]
             now = time.time()
             rms = float(np.sqrt(np.mean((pcm / 32768.0) ** 2)))
             LEVEL["rms"] = rms
+            # "talking" = VAD says speech AND clearly louder than the room noise
+            b = pcm.tobytes()
+            loud = rms > max(0.01, 2.5 * state["noise"])
+            speechy = loud and any(vad.is_speech(b[i:i + 640], 16000) for i in range(0, len(b) - 639, 640))
             if PTT.recording and state["armed_at"]:
-                # "talking" = VAD says speech AND clearly louder than the room noise
-                b = pcm.tobytes()
-                loud = rms > max(0.01, 2.5 * state["noise"])
-                if loud and any(vad.is_speech(b[i:i + 640], 16000) for i in range(0, len(b) - 639, 640)):
+                seg = None
+                if now < state.get("ignore_until", 0):
+                    continue                         # skip the wake "ding"
+                if speechy:
                     state["last_voice"] = now
                     state["heard"] = True
                 done = False
@@ -742,6 +865,25 @@ def _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug)
                 continue
             if not WAKE_STATE["enabled"]:
                 continue
+            # cut idle speech into short phrases for the "Hey <name>" spotter
+            if spotter is not None:
+                if PTT.recording or speaking() or now < state["cooldown"]:
+                    seg = None
+                elif seg is None:
+                    if speechy:
+                        seg, seg_quiet = list(pre) + [pcm.copy()], 0
+                    else:
+                        pre.append(pcm.copy())
+                else:
+                    seg.append(pcm.copy())
+                    seg_quiet = 0 if speechy else seg_quiet + 1
+                    if seg_quiet >= 7 or len(seg) >= 56:          # ~0.56 s pause or 4.5 s max
+                        if len(seg) >= 8:
+                            spotter.offer(np.concatenate(seg))
+                        seg = None
+                        pre.clear()
+            if spotter is not None and os.environ.get("WAKE_HEY_JARVIS", "0") != "1":
+                continue          # "hey jarvis" model off: it also fires on "hey fatima"
             scores = model.predict(pcm)
             top = max(scores.values())
             if debug and top >= 0.1 and now - last_dbg > 0.3:

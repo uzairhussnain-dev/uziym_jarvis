@@ -316,13 +316,23 @@ DIRECT = [
 ]
 
 
+_WAKE_NAMES = ["jarvis"] + [n.strip().lower() for n in os.environ.get(
+    "WAKE_NAMES", os.environ.get("ASSISTANT_NAME", "Fatima")).split(",") if n.strip()]
+_NAME_RX = re.compile(r"^\s*(?:(?:hey|hi|hello|ok(?:ay)?),?\s+)?(?:" + "|".join(map(re.escape, _WAKE_NAMES))
+                      + r")\b[\s,.!]*", re.I)
+
+
+def _strip_name(text):
+    return _NAME_RX.sub("", text)
+
+
 def match_direct(text):
     # "type/copy <literal text>": keep the user's original capitalisation
-    raw = re.sub(r"^(?:hey,?\s+)?jarvis[,\s]*", "", text.strip(), flags=re.I).rstrip(" ")
+    raw = _strip_name(text.strip()).rstrip(" ")
     m = re.match(r"^(type|copy)\s+(?!(?:an?|me|the)\s)(.+?)[.!]?$", raw, flags=re.I)
     if m:
         return ("copy_text" if m.group(1).lower() == "copy" else "type_text"), {"text": m.group(2)}
-    t = re.sub(r"^(?:hey,?\s+)?jarvis[,\s]*", "", text.strip().lower())
+    t = _strip_name(text.strip()).lower()
     t = re.sub(r"\s*(?:please|for me|now)\s*$", "", t.rstrip(".!? "))
     for rx, tool, build in DIRECT:
         m = re.match(rx, t)
