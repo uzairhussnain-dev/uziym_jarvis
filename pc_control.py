@@ -183,6 +183,31 @@ def media(a):
             "Previous": "Previous track."}.get(method, f"{method}.")
 
 
+def play_youtube(a):
+    """Find the first YouTube result and play it in the user's normal browser."""
+    a = _args(a)
+    q = str(a.get("query") or a.get("name") or a.get("url") or "").strip()
+    if not q:
+        return "What should I play on YouTube?"
+    from urllib.parse import quote_plus
+    results = "https://www.youtube.com/results?search_query=" + quote_plus(q)
+    url, title = results, None
+    try:
+        import requests
+        r = requests.get(results, timeout=10, headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Firefox/130.0", "Accept-Language": "en"})
+        vid = re.search(r'"videoId":"([\w-]{11})"', r.text)
+        t = re.search(r'"title":\{"runs":\[\{"text":"([^"]{2,120})"', r.text)
+        if vid:
+            url = f"https://www.youtube.com/watch?v={vid.group(1)}"
+            title = t.group(1).encode().decode("unicode_escape", "ignore") if t else None
+    except Exception:
+        pass
+    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    return f"Playing {title} on YouTube." if title else f"Opening YouTube results for {q}."
+
+
 def lock_screen(a=None):
     ok, _ = _run(["loginctl", "lock-session"])
     return "Locking the screen." if ok else "I couldn't lock the screen."
@@ -190,11 +215,16 @@ def lock_screen(a=None):
 
 TOOLS = {
     "open_app": (open_app, 'Open an installed desktop application. Args: {"name": "firefox"}'),
-    "open_website": (open_website, 'Open a website or web search in the browser. Args: {"url": "youtube.com"}'),
+    "open_website": (open_website, 'Open a website or web search in the user\'s visible browser (Firefox). '
+                                   'Args: {"url": "youtube.com"}. Prefer this over the browser tool, which is invisible.'),
     "volume": (volume, 'Get or change speaker volume. Args: {"action": "get|up|down|set|mute|unmute", "level": 0-100}'),
     "brightness": (brightness, 'Get or change screen brightness. Args: {"action": "get|up|down|set", "level": 0-100}'),
     "media": (media, 'Control music/video playback. Args: {"action": "play_pause|next|previous|stop"}'),
     "lock_screen": (lock_screen, "Lock the computer screen. Args: {}"),
+    "play_youtube": (play_youtube, 'Find and PLAY a song/video on YouTube in the user\'s visible browser. '
+                                   'Args: {"query": "..."} written in English/Roman letters (e.g. "Tujhe Dekha To song DDLJ"); '
+                                   'add "song" if the user asked for a song. Use this (not the browser tool) '
+                                   'whenever the user wants to watch/listen/play something.'),
 }
 
 # Simple phrases handled instantly, without an LLM call: (regex, tool, args-builder)
@@ -212,6 +242,8 @@ DIRECT = [
     (r"^(?:next|skip)(?: (?:song|track))?$", "media", lambda m: {"action": "next"}),
     (r"^previous(?: (?:song|track))?$", "media", lambda m: {"action": "previous"}),
     (r"^lock(?: (?:the |my )?(?:screen|computer|pc|laptop))?$", "lock_screen", lambda m: {}),
+    (r"^(?:play|put on|watch) (.+?) (?:on|from) youtube$", "play_youtube", lambda m: {"query": m.group(1)}),
+    (r"^(?:youtube|search youtube for|play on youtube) (.+)$", "play_youtube", lambda m: {"query": m.group(1)}),
     (r"^(?:open|go to|visit) (?:website )?([\w-]+\.[\w.\-/]+)$", "open_website", lambda m: {"url": m.group(1)}),
     (r"^(?:open|launch|start|run) (?:the |my )?(.+?)(?: app| application)?$", "open_app", lambda m: {"name": m.group(1)}),
 ]

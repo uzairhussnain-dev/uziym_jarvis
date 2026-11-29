@@ -39,12 +39,15 @@ Simple commands run instantly, with no Groq call:
 |---|---|
 | "open firefox", "open calculator", "open vs code", "open terminal", "open files" | launches an installed app |
 | "open youtube.com" | opens the website |
+| "play Mehndi Laga Ke Rakhna on YouTube", "youtube DDLJ songs" (or in Urdu: "یوٹیوب پر … کا گانا چلاؤ") | finds the top video and plays it in Firefox |
 | "volume up" / "volume down" / "set volume to 40" / "mute" / "unmute" | speaker volume |
 | "brightness up" / "brightness down" / "brightness 50" | screen brightness (never below 5%) |
 | "play" / "pause" / "next song" / "previous song" | media in Firefox, Spotify, VLC and similar players |
 | "lock screen" | locks the PC |
 
 Natural phrasing ("make the screen a bit brighter", "how loud is it?") and Urdu go through the model, which picks the right tool. These tools are in `pc_control.py`.
+
+The `browser` tool (Playwright, needs `venv/bin/playwright install chromium`) is invisible: Jarvis uses it in the background to read web pages. Anything you want to *see* opens in Firefox.
 
 For safety, Jarvis **can't** run shell commands, delete files, shut down, or control the mouse and keyboard.
 
@@ -58,6 +61,7 @@ venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
 venv/bin/pip install "jarvise[all]==1.1.0" edge-tts arabic-reshaper python-bidi
 venv/bin/pip install --no-deps openwakeword==0.6.0
 venv/bin/python -c "import openwakeword.utils as u; u.download_models(model_names=['hey_jarvis'])"
+venv/bin/playwright install chromium
 mkdir -p models/kokoro && cd models/kokoro && for f in kokoro-v1.0.int8.onnx voices-v1.0.bin; do curl -fLO https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/$f; done; cd ~/jarvis
 (umask 077; read -rsp "Groq API key: " k; echo; printf 'GROQ_API_KEY=%s\n' "$k" > .env; unset k)
 ./start-jarvis.sh --check

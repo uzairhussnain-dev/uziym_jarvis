@@ -109,7 +109,7 @@ def _chat(self, messages, model=None, temperature=0.7):
     style = os.environ.get("REPLY_STYLE",
                            "Reply in the same language the user used (if they speak Urdu, "
                            "answer in Urdu script). Keep answers short: 1-2 sentences, "
-                           "because they are spoken aloud.")
+                           "because they are spoken aloud. Never use emoji.")
     if style and messages and messages[0].get("role") == "system":
         payload["messages"] = [{**messages[0], "content": messages[0]["content"] + "\n\n" + style},
                                *messages[1:]]

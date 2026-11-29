@@ -258,6 +258,7 @@ class App:
 
     # ------------------------------------------------ helpers
     def add(self, who, text):
+        text = EMOJI_RX.sub("", text).strip()
         self.chat.configure(state="normal")
         if who == "sys":
             self.chat.insert("end", text + "\n", "sys")
