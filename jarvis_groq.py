@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+"""
+jarvis_groq.py — launcher wrapper around the `jarvise` package (PyPI: jarvise 1.1.0).
+
+What it changes vs. plain `jarvise --way`:
+  * Groq is selected non-interactively: key from ~/jarvis/.env (or an exported
+    GROQ_API_KEY), model from ~/jarvis/jarvis.conf. The key is never printed and
+    jarvise's own "save key to ./.env" step is bypassed.
+  * Push-to-talk without root: jarvise uses the `keyboard` lib (global /dev/input
+    hook -> needs root on Linux, and fires on every Space/Enter in every app).
+    Replaced with: press ENTER on an empty line to start talking, ENTER again to stop.
+  * Optional wake word ("hey jarvis", openWakeWord, runs locally) with
+    silence-based end-of-speech detection.  Enable with --wake or WAKE_WORD_ENABLED=1.
+  * TTS model files are read from ~/jarvis/models/kokoro; if Kokoro can't load,
+    replies are spoken with espeak-ng instead of staying silent.
+
+Usage:  start-jarvis.sh [--text-only] [--wake] [--verbose] [--disable-router]
+"""
+import builtins
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+HOME = Path(__file__).resolve().parent          # ~/jarvis
+os.chdir(HOME)                                  # jarvise uses ./data relative paths
+
+from dotenv import dotenv_values  # noqa: E402
+
+# ---------------------------------------------------------------- config / secrets
+conf = {k: v for k, v in dotenv_values(HOME / "jarvis.conf").items() if v is not None}
+secrets = {k: v for k, v in dotenv_values(HOME / ".env").items() if v}
+for k, v in conf.items():
+    os.environ.setdefault(k, v)
+if secrets.get("GROQ_API_KEY"):
+    os.environ["GROQ_API_KEY"] = secrets["GROQ_API_KEY"]   # file wins over stale export
+
+GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
+if not GROQ_KEY:
+    sys.exit("GROQ_API_KEY not found. Put it in ~/jarvis/.env (see ~/jarvis/README.md).")
+
+argv = sys.argv[1:]
+WAKE = "--wake" in argv or os.environ.get("WAKE_WORD_ENABLED", "0") == "1"
+argv = [a for a in argv if a != "--wake"]
+TEXT_ONLY = "--text-only" in argv
+sys.argv = [sys.argv[0], "--way", *argv]        # --way => cloud provider path
+
+# ---------------------------------------------------------------- import jarvise
+import main as jmain  # noqa: E402  (jarvise's top-level module)
+
+
+def _prompt_way():
+    return "groq", GROQ_KEY, GROQ_MODEL
+
+
+jmain.prompt_way = _prompt_way
+
+# ---------------------------------------------------------------- Groq provider fixes
+# jarvise describes tools in the prompt and expects text like
+#   Action: tool_name: {"param": "value"}
+# gpt-oss models instead emit *native* tool calls, which Groq rejects with
+# code "tool_use_failed" (in-stream for voice, HTTP 400 for text) -> jarvise saw an
+# empty reply and stayed silent. We translate the attempted call into jarvise's
+# text format. Also: decode the SSE stream as UTF-8 (requests assumed Latin-1),
+# and surface any other Groq error as a spoken/printed message instead of silence.
+import json as _json  # noqa: E402
+import requests as _requests  # noqa: E402
+from loguru import logger as _log  # noqa: E402
+from brain.providers import cloud as _cloud  # noqa: E402
+
+
+def _err_to_text(err: dict) -> str:
+    if err.get("code") == "tool_use_failed" and err.get("failed_generation"):
+        try:
+            call = _json.loads(err["failed_generation"])
+            if isinstance(call, list):
+                call = call[0]
+            name = str(call.get("name", "")).split(".")[-1]   # "functions.web_search" -> web_search
+            args = call.get("arguments", call.get("parameters", {}))
+            if isinstance(args, str):
+                args = _json.loads(args or "{}")
+            if name:
+                _log.info(f"Translated native tool call -> Action: {name}")
+                return f"Action: {name}: {_json.dumps(args)}"
+        except Exception:
+            pass
+    msg = err.get("message", "unknown error")
+    _log.error(f"Groq error: {msg}")
+    return f"Sorry, Groq returned an error: {msg[:160]}"
+
+
+import re as _re  # noqa: E402
+import time as _time  # noqa: E402
+
+
+def _chat(self, messages, model=None, temperature=0.7):
+    """Non-streaming Groq call with 429 retry, UTF-8, native-tool-call translation."""
+    # Groq free tier: qwen has a 1000 *output*-tokens/minute limit and counts max_tokens
+    # against it -> without a cap one request is "too large" (429). Also disable qwen's
+    # thinking: it wastes tokens and makes qwen emit <tool_call> instead of ReAct text.
+    payload = {"model": model or self._model, "messages": messages, "temperature": temperature,
+               "max_tokens": int(os.environ.get("GROQ_MAX_TOKENS", "350"))}
+    if payload["model"].startswith("qwen/"):
+        payload["reasoning_effort"] = "none"
+    style = os.environ.get("REPLY_STYLE",
+                           "Reply in the same language the user used (if they speak Urdu, "
+                           "answer in Urdu script). Keep answers short: 1-2 sentences, "
+                           "because they are spoken aloud.")
+    if style and messages and messages[0].get("role") == "system":
+        payload["messages"] = [{**messages[0], "content": messages[0]["content"] + "\n\n" + style},
+                               *messages[1:]]
+    r = None
+    for attempt in range(4):
+        try:
+            r = self._session.post(f"{self._base_url}/chat/completions", json=payload, timeout=120)
+        except _requests.exceptions.RequestException as e:
+            _log.error(f"Groq request failed: {e}")
+            return {"message": {"content": "Sorry, I couldn't reach Groq. Check the internet connection."}}
+        if r.status_code == 429 and attempt < 3:
+            try:
+                wait = float(r.headers.get("retry-after") or 0)
+            except ValueError:
+                wait = 0
+            wait = min(max(wait, 2.0 * (attempt + 1)), 15)
+            _log.warning(f"Groq rate limit (429) - retrying in {wait:.0f}s")
+            _time.sleep(wait)
+            continue
+        break
+    if r.status_code != 200:
+        try:
+            err = r.json().get("error", {})
+        except Exception:
+            err = {"message": f"HTTP {r.status_code}"}
+        if r.status_code == 429:
+            err["message"] = "rate limit reached (HTTP 429). Wait a minute, or change GROQ_MODEL."
+        return {"message": {"content": _err_to_text(err)}}
+    r.encoding = "utf-8"
+    msg = (r.json().get("choices") or [{}])[0].get("message") or {}
+    content = msg.get("content") or ""
+    if not content.strip() and msg.get("tool_calls"):
+        fn = msg["tool_calls"][0].get("function", {})
+        content = _err_to_text({"code": "tool_use_failed", "failed_generation":
+                                _json.dumps({"name": fn.get("name"),
+                                             "arguments": fn.get("arguments") or "{}"})})
+    content = _re.sub(r"<think>.*?</think>", "", content, flags=_re.S).strip()
+    return {"message": {"content": content}}
+
+
+def _stream_chat(self, messages, model=None, temperature=0.7):
+    yield self.chat(messages, model=model, temperature=temperature)["message"]["content"]
+
+
+_cloud.CloudProvider.chat = _chat
+_cloud.CloudProvider.stream_chat = _stream_chat
+
+# Voice replies: jarvise's stream_run speaks the raw ReAct text ("Thought: ... Action: ...").
+# Use the non-streaming run(), which returns only the cleaned final answer.
+from brain.agent import ReActAgent as _Agent  # noqa: E402
+
+
+def _stream_run(self, user_input, memory_context=None):
+    yield self.run(user_input, memory_context=memory_context), False
+    yield "", True
+
+
+_Agent.stream_run = _stream_run
+
+# get_time: jarvise's version ignores any timezone and returns unlabeled local time, so
+# "time in India" got answered with Pakistan time. Replace with a timezone-aware tool.
+from datetime import datetime as _dt  # noqa: E402
+from zoneinfo import ZoneInfo as _ZI, available_timezones as _all_tz  # noqa: E402
+import brain.tools as _btools  # noqa: E402
+
+_TZ_ALIAS = {
+    "india": "Asia/Kolkata", "ist": "Asia/Kolkata", "delhi": "Asia/Kolkata", "mumbai": "Asia/Kolkata",
+    "pakistan": "Asia/Karachi", "pkt": "Asia/Karachi", "lahore": "Asia/Karachi", "islamabad": "Asia/Karachi",
+    "uk": "Europe/London", "england": "Europe/London", "britain": "Europe/London",
+    "usa": "America/New_York", "us": "America/New_York", "new york": "America/New_York",
+    "california": "America/Los_Angeles", "uae": "Asia/Dubai", "saudi arabia": "Asia/Riyadh",
+    "japan": "Asia/Tokyo", "china": "Asia/Shanghai", "bangladesh": "Asia/Dhaka",
+    "afghanistan": "Asia/Kabul", "iran": "Asia/Tehran", "turkey": "Europe/Istanbul",
+    "germany": "Europe/Berlin", "france": "Europe/Paris", "australia": "Australia/Sydney",
+    "canada": "America/Toronto", "utc": "UTC", "gmt": "UTC",
+}
+
+
+def _resolve_tz(q):
+    if not q:
+        return None
+    q = str(q).strip()
+    if q.lower() in _TZ_ALIAS:
+        return _TZ_ALIAS[q.lower()]
+    try:
+        _ZI(q)
+        return q
+    except Exception:
+        pass
+    key = q.lower().replace(" ", "_")
+    for tz in sorted(_all_tz()):
+        if tz.lower().split("/")[-1] == key:
+            return tz
+    return None
+
+
+def _get_time(args):
+    if isinstance(args, str):
+        try:
+            args = _json.loads(args or "{}")
+        except Exception:
+            args = {"timezone": args}
+    args = args or {}
+    q = args.get("timezone") or args.get("tz") or args.get("location") or args.get("city") \
+        or args.get("country")
+    tzname = _resolve_tz(q)
+    if q and not tzname:
+        return f"Unknown timezone/place '{q}'. Use an IANA name like Asia/Kolkata."
+    now = _dt.now(_ZI(tzname)) if tzname else _dt.now().astimezone()
+    label = tzname or f"local time, {now.tzname()}"
+    return f"{now.strftime('%I:%M %p, %A %d %B %Y')} ({label}, UTC{now.strftime('%z')[:3]}:{now.strftime('%z')[3:]})"
+
+
+_orig_registry = _btools.create_tools_registry
+
+
+def _registry(*a, **kw):
+    reg = _orig_registry(*a, **kw)
+    reg.register("get_time", _get_time,
+                 'Get the current time. Args: {"timezone": "<IANA name or country/city>"} '
+                 '- e.g. {"timezone": "Asia/Kolkata"}. Omit args for the user\'s local time.')
+    for _name, (_fn, _desc) in pc_control.TOOLS.items():
+        reg.register(_name, _fn, _desc)
+    return reg
+
+
+_btools.create_tools_registry = _registry
+jmain.create_tools_registry = _registry
+
+# PC control: simple phrases ("open firefox", "volume up", "lock screen") run the tool
+# directly (instant, no Groq call). jarvise's own "open *" routes were Windows-only.
+import pc_control  # noqa: E402
+from brain import router as _router  # noqa: E402
+
+_orig_route = _router.CommandRouter.route
+
+
+def _route(self, user_input):
+    hit = pc_control.match_direct(user_input)
+    if hit:
+        _log.info(f"PC control (direct): {hit[0]} {hit[1]}")
+        return _router.RouterResult(route_type=_router.RouteType.DIRECT_TOOL, tool_name=hit[0],
+                                    tool_args=hit[1], confidence=1.0, execution_time_ms=0.0)
+    res = _orig_route(self, user_input)
+    if res.route_type == _router.RouteType.DIRECT_TOOL and res.tool_name == "filesystem" \
+            and (res.tool_args or {}).get("action") == "open":
+        return _router.RouterResult(route_type=_router.RouteType.LLM_AGENT)   # Windows-only route
+    return res
+
+
+_router.CommandRouter.route = _route
+
+# ---------------------------------------------------------------- push-to-talk
+CYAN, DIM, RESET = "\033[36m", "\033[2m", "\033[0m"
+
+
+class _PTT:
+    """Shared controller; the patched KeyboardHandler registers its callbacks here."""
+    def __init__(self):
+        self.handler = None
+        self.recording = False
+        self.lock = threading.Lock()
+
+    def press(self, source="enter"):
+        with self.lock:
+            if self.handler is None or self.recording:
+                return False
+            self.recording = True
+        print(f"\n{CYAN}🎙  Listening ({source})… "
+              f"{'press ENTER to stop' if source == 'enter' else 'stop talking to finish'}{RESET}",
+              flush=True)
+        cb = self.handler._on_press_callback
+        pipe = getattr(cb, "__self__", None)          # the VoicePipeline instance
+        if pipe is not None and hasattr(pipe, "stop_speaking"):
+            try:
+                pipe.stop_speaking()                  # don't record Jarvis's own voice
+            except Exception:
+                pass
+        cb and cb()
+        return True
+
+    def release(self):
+        with self.lock:
+            if not self.recording:
+                return
+            self.recording = False
+        print(f"{DIM}… processing{RESET}", flush=True)
+        self.handler._on_release_callback and self.handler._on_release_callback()
+
+
+PTT = _PTT()
+SPEECH = {"until": 0.0}   # timestamp until which Jarvis is (probably) speaking
+
+if not TEXT_ONLY:
+    sys.modules.setdefault("keyboard", type(sys)("keyboard"))   # never import the root-only lib
+    import voice.keyboard_handler as kh  # noqa: E402
+
+    def _kh_start(self):
+        PTT.handler = self
+        print(f"{CYAN}Voice ready: press ENTER on an empty line to talk, ENTER again to stop."
+              f"{' Or say “hey jarvis”.' if WAKE else ''}{RESET}")
+
+    def _kh_stop(self):
+        PTT.handler = None
+
+    kh.KeyboardHandler.start = _kh_start
+    kh.KeyboardHandler.stop = _kh_stop
+    import voice.pipeline as vp  # noqa: E402
+    vp.KeyboardHandler = kh.KeyboardHandler
+
+    # faster-whisper 1.2.x calls av.open(..., metadata_errors=...), which PyAV >= 15
+    # removed -> "open() got an unexpected keyword argument 'metadata_errors'".
+    try:
+        import av as _av
+        import faster_whisper.audio as _fwa
+        _av_open = _av.open
+
+        def _av_open_compat(*a, **kw):
+            try:
+                return _av_open(*a, **kw)
+            except TypeError as e:
+                if "metadata_errors" not in str(e):
+                    raise
+                kw.pop("metadata_errors", None)
+                return _av_open(*a, **kw)
+
+        _fwa.av.open = _av_open_compat
+    except Exception:
+        pass
+
+    # Kokoro model location + espeak-ng fallback
+    import voice.tts as vtts  # noqa: E402
+    kdir = HOME / "models" / "kokoro"
+    vtts.DEFAULT_MODEL_PATH = str(kdir / "kokoro-v1.0.int8.onnx")
+    vtts.DEFAULT_VOICES_PATH = str(kdir / "voices-v1.0.bin")
+    _voice = os.environ.get("TTS_VOICE", "bf_emma")
+    _orig_init = vp.VoicePipeline.__init__
+
+    def _vp_init(self, *a, **kw):
+        kw.setdefault("tts_voice", _voice)
+        _orig_init(self, *a, **kw)
+        if self._tts is None:
+            print(f"{DIM}Kokoro TTS unavailable -> using espeak-ng{RESET}")
+
+    vp.VoicePipeline.__init__ = _vp_init
+    _orig_speak = vp.VoicePipeline.speak_streaming
+    ESPEAK = shutil.which("espeak-ng") or shutil.which("espeak")
+
+    URDU_VOICE = os.environ.get("URDU_VOICE", "ur-PK-AsadNeural")   # or ur-PK-UzmaNeural, espeak
+
+    def _espeak_ur(text):
+        if ESPEAK:
+            subprocess.run([ESPEAK, "-v", "ur", "-s", "150", text],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _speak_urdu(pipe, text):
+        """Urdu reply -> Microsoft neural voice (edge-tts, online); espeak-ng fallback."""
+        if URDU_VOICE == "espeak":
+            return _espeak_ur(text)
+        try:
+            import asyncio
+            import edge_tts
+            import numpy as np
+
+            async def _synth():
+                buf = bytearray()
+                async for ch in edge_tts.Communicate(text, URDU_VOICE).stream():
+                    if ch["type"] == "audio":
+                        buf.extend(ch["data"])
+                return bytes(buf)
+
+            mp3 = asyncio.run(_synth())
+            audio, sr = _sf.read(_io.BytesIO(mp3), dtype="float32")
+            if audio.ndim > 1:
+                audio = audio.mean(axis=1)
+            if sr != 24000:
+                import librosa
+                audio = librosa.resample(audio, orig_sr=sr, target_sr=24000).astype(np.float32)
+            pipe._audio_output.play(audio, wait=False)   # same output: Enter can interrupt
+        except Exception as e:
+            _log.warning(f"Urdu neural TTS failed ({e}); using espeak-ng")
+            _espeak_ur(text)
+
+    def _speak(self, text):
+        if text and _re.search(r"[؀-ۿ]", text):   # Urdu/Arabic script
+            threading.Thread(target=_speak_urdu, args=(self, text), daemon=True).start()
+            return
+        if self._tts is None:
+            if ESPEAK and text:
+                threading.Thread(target=subprocess.run, daemon=True,
+                                 args=([ESPEAK, "-v", "en-gb", "-s", "165", text],),
+                                 kwargs={"stdout": subprocess.DEVNULL,
+                                         "stderr": subprocess.DEVNULL}).start()
+            return
+        _orig_speak(self, text)
+
+    vp.VoicePipeline.speak_streaming = _speak
+
+    # jarvise AudioOutput.stop() holds self._lock while stream.stop() waits for the
+    # PortAudio callback - which itself needs self._lock -> deadlock whenever you
+    # interrupt Jarvis mid-sentence. Release the lock before touching the stream.
+    import voice.audio_output as _ao  # noqa: E402
+
+    def _ao_stop(self):
+        with self._lock:
+            self._is_playing = False
+            self._is_paused = False
+            self._queue.clear()
+            self._playback_position = 0
+            stream, self._stream = self._stream, None
+        if stream is not None:
+            try:
+                stream.abort()
+                stream.close()
+            except Exception:
+                pass
+        SPEECH["until"] = time.time() + 0.3
+
+    _ao.AudioOutput.stop = _ao_stop
+
+    # remember when Jarvis is talking so the wake word ignores its own voice
+    _orig_play = _ao.AudioOutput.play
+
+    def _ao_play(self, audio, wait=True):
+        try:
+            SPEECH["until"] = max(SPEECH["until"], time.time() + len(audio) / 24000 + 0.8)
+        except Exception:
+            pass
+        return _orig_play(self, audio, wait=wait)
+
+    _ao.AudioOutput.play = _ao_play
+
+    # ------------------------------------------------ STT via Groq Whisper (optional)
+    # jarvise auto-picks local whisper "tiny" on CPU-only laptops: poor with accents,
+    # and it hallucinates YouTube phrases on noise. Groq's whisper-large-v3-turbo is
+    # far more accurate and supports Urdu. STT_ENGINE=local switches back to on-device.
+    import io as _io
+    import soundfile as _sf
+    import voice.stt as _stt
+
+    STT_ENGINE = os.environ.get("STT_ENGINE", "groq").lower()
+    STT_LANG = os.environ.get("STT_LANGUAGE", "auto").lower()          # auto | en | ur
+    _HALLU = ("thank you", "thanks for watching", "see you in the next video", "subscribe",
+              "bye", "you", "i'll see you next time", "please subscribe")
+    _orig_transcribe = _stt.STTEngine.transcribe
+
+    def _groq_stt(audio, sample_rate, lang):
+        buf = _io.BytesIO()
+        _sf.write(buf, audio, sample_rate, format="WAV", subtype="PCM_16")
+        buf.seek(0)
+        data = {"model": os.environ.get("STT_GROQ_MODEL", "whisper-large-v3-turbo"),
+                "response_format": "verbose_json", "temperature": "0"}
+        if lang:
+            data["language"] = lang
+        if lang == "ur":
+            data["prompt"] = "یہ اردو میں گفتگو ہے۔"   # neutral hint: "this is an Urdu conversation" (Urdu script)
+        elif lang in (None, "en"):
+            data["prompt"] = "Hey Jarvis."
+        r = _requests.post("https://api.groq.com/openai/v1/audio/transcriptions",
+                           headers={"Authorization": f"Bearer {GROQ_KEY}"},
+                           files={"file": ("speech.wav", buf, "audio/wav")}, data=data, timeout=30)
+        r.raise_for_status()
+        return r.json()
+
+    def _transcribe(self, audio_data, sample_rate=16000):
+        if STT_ENGINE != "groq":
+            return _orig_transcribe(self, audio_data, sample_rate)
+        try:
+            lang = None if STT_LANG == "auto" else STT_LANG
+            d = _groq_stt(audio_data, sample_rate, lang)
+            # Urdu is often mis-detected as Arabic/Persian/Hindi -> redo as Urdu
+            # ... and Urdu detected with the English hint comes back romanized -> redo too
+            def _lp(x):
+                return sum(s.get("avg_logprob", -9) for s in x.get("segments", []) or [{}]) \
+                    / max(1, len(x.get("segments", [])))
+            detected = str(d.get("language", "")).lower()
+            if lang is None and detected in ("arabic", "persian", "hindi", "urdu"):
+                d = _groq_stt(audio_data, sample_rate, "ur")
+            elif lang is None and detected == "english" and _lp(d) < -0.7:
+                # low-confidence "English" is often mis-detected Urdu: try both, keep best
+                d_ur = _groq_stt(audio_data, sample_rate, "ur")
+                if _lp(d_ur) > _lp(d):
+                    d = d_ur
+            segs = [s for s in d.get("segments", []) if s.get("no_speech_prob", 0) < 0.6]
+            text = " ".join(s.get("text", "").strip() for s in segs).strip()
+            text = _re.sub(r"^\s*hey,?\s+jarvis[\s,.!]*", "", text, flags=_re.I).strip()
+            plain = _re.sub(r"[^\w\s']", "", text).strip().lower()
+            if not plain or plain in _HALLU:
+                _log.info(f"Ignored non-speech / hallucination: {text!r}")
+                return "", 0.0
+            _log.info(f"Groq STT ({d.get('language')}): {text!r}")
+            return text, 0.9
+        except Exception as e:
+            _log.warning(f"Groq STT failed ({e}); using local whisper")
+            return _orig_transcribe(self, audio_data, sample_rate)
+
+    _stt.STTEngine.transcribe = _transcribe
+
+
+_real_input = builtins.input
+
+def _input(prompt=""):
+    while True:
+        try:
+            s = _real_input(prompt)
+        except EOFError:               # stdin closed: jarvise would loop forever
+            raise KeyboardInterrupt
+        if prompt.strip() == "You:" and PTT.handler is not None and not s.strip():
+            if PTT.recording:
+                PTT.release()
+            else:
+                PTT.press("enter")
+            continue
+        return s
+
+builtins.input = _input
+
+# ---------------------------------------------------------------- wake word
+def _wake_loop():
+    try:
+        import numpy as np
+        import sounddevice as sd
+        import webrtcvad
+        from openwakeword.model import Model
+    except Exception as e:  # pragma: no cover
+        print(f"Wake word disabled ({e})")
+        return
+    name = os.environ.get("WAKE_WORD_MODEL", "hey_jarvis")
+    thresh = float(os.environ.get("WAKE_WORD_THRESHOLD", "0.5"))
+    silence_s = float(os.environ.get("WAKE_SILENCE_SECONDS", "1.2"))
+    max_s = float(os.environ.get("WAKE_MAX_SECONDS", "10"))
+    try:
+        model = Model(wakeword_models=[name], inference_framework="onnx")
+    except Exception as e:
+        print(f"Wake word disabled: could not load '{name}' ({e})")
+        return
+    vad = webrtcvad.Vad(2)
+    CH = 1280  # 80 ms @ 16 kHz
+    state = {"armed_at": 0.0, "last_voice": 0.0, "cooldown": 0.0, "noise": 0.02}
+    debug = os.environ.get("WAKE_DEBUG", "0") == "1"
+    while PTT.handler is None:
+        time.sleep(0.2)
+    try:
+        _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug)
+    except Exception as e:
+        print(f"\n⚠️  Wake word stopped: {type(e).__name__}: {e}  (Enter push-to-talk still works)",
+              flush=True)
+
+
+def _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug):
+    with sd.InputStream(samplerate=16000, channels=1, dtype="int16", blocksize=CH) as st:
+        print(f"{DIM}👂 Wake word listening (threshold {thresh}){RESET}", flush=True)
+        last_dbg = 0.0
+        while True:
+            pcm, _ = st.read(CH)
+            pcm = pcm[:, 0]
+            now = time.time()
+            rms = float(np.sqrt(np.mean((pcm / 32768.0) ** 2)))
+            if PTT.recording and state["armed_at"]:
+                # "still talking" = VAD says speech AND clearly louder than the room noise
+                b = pcm.tobytes()
+                loud = rms > max(0.01, 2.5 * state["noise"])
+                if loud and any(vad.is_speech(b[i:i + 640], 16000) for i in range(0, len(b) - 639, 640)):
+                    state["last_voice"] = now
+                if (now - state["last_voice"] > silence_s and now - state["armed_at"] > 1.5) \
+                        or now - state["armed_at"] > max_s:
+                    state["armed_at"] = 0.0
+                    state["cooldown"] = now + 2.0
+                    PTT.release()
+                    model.reset()
+                continue
+            if not PTT.recording:   # track background noise level while idle
+                state["noise"] = 0.98 * state["noise"] + 0.02 * rms
+            scores = model.predict(pcm)
+            top = max(scores.values())
+            if debug and top >= 0.1 and now - last_dbg > 0.3:
+                rms = float(np.sqrt(np.mean((pcm / 32768.0) ** 2)))
+                print(f"{DIM}[wake] score {top:.2f} (need {thresh}), mic rms {rms:.3f}{RESET}", flush=True)
+                last_dbg = now
+            if now > state["cooldown"] and now > SPEECH["until"] and top >= thresh:
+                if PTT.press("wake word"):
+                    state["armed_at"] = state["last_voice"] = now
+                model.reset()
+
+
+if WAKE and not TEXT_ONLY:
+    threading.Thread(target=_wake_loop, daemon=True).start()
+
+print(f"{DIM}Provider: Groq | model: {GROQ_MODEL} | key: loaded (hidden){RESET}")
+jmain.main()

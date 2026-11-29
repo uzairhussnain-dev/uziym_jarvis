@@ -1,0 +1,16 @@
+# --- secrets: NEVER commit (Groq API key lives here) ---
+.env
+.env.*
+*.key
+*.pem
+
+# --- local environment / large files ---
+venv/
+.venv/
+__pycache__/
+*.pyc
+models/
+
+# --- personal data written by jarvise (memory, logs, history) ---
+data/
+*.log
