@@ -208,6 +208,33 @@ def play_youtube(a):
     return f"Playing {title} on YouTube." if title else f"Opening YouTube results for {q}."
 
 
+_CLIP_PID = Path(__file__).resolve().parent / "data" / "clip.pid"
+
+
+def copy_text(a):
+    """Put text on the clipboard (Wayland blocks apps from typing into other windows)."""
+    text = str(_args(a).get("text") or _args(a).get("name") or "").strip()
+    if not text:
+        return "What should I type?"
+    try:                                   # replace any previous clipboard helper
+        old = int(_CLIP_PID.read_text())
+        os.kill(old, 15)
+    except Exception:
+        pass
+    import sys
+    helper = Path(__file__).resolve().parent / "clip_helper.py"
+    p = subprocess.Popen([sys.executable, str(helper)], stdin=subprocess.PIPE,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    p.stdin.write(text.encode("utf-8"))
+    p.stdin.close()
+    try:
+        _CLIP_PID.parent.mkdir(exist_ok=True)
+        _CLIP_PID.write_text(str(p.pid))
+    except Exception:
+        pass
+    return "Copied. Press Ctrl+V where you want it."
+
+
 def lock_screen(a=None):
     ok, _ = _run(["loginctl", "lock-session"])
     return "Locking the screen." if ok else "I couldn't lock the screen."
@@ -221,6 +248,10 @@ TOOLS = {
     "brightness": (brightness, 'Get or change screen brightness. Args: {"action": "get|up|down|set", "level": 0-100}'),
     "media": (media, 'Control music/video playback. Args: {"action": "play_pause|next|previous|stop"}'),
     "lock_screen": (lock_screen, "Lock the computer screen. Args: {}"),
+    "copy_text": (copy_text, 'ALWAYS use this when the user asks you to type, write, draft or copy any text for them '
+                             '(Urdu: ٹائپ کرو، لکھو، لکھ دو). Compose the text, pass it here, then tell them to '
+                             'press Ctrl+V. Args: {"text": "<the full text>"}. '
+                             'You cannot type into windows directly.'),
     "play_youtube": (play_youtube, 'Find and PLAY a song/video on YouTube in the user\'s visible browser. '
                                    'Args: {"query": "..."} written in English/Roman letters (e.g. "Tujhe Dekha To song DDLJ"); '
                                    'add "song" if the user asked for a song. Use this (not the browser tool) '
@@ -242,6 +273,7 @@ DIRECT = [
     (r"^(?:next|skip)(?: (?:song|track))?$", "media", lambda m: {"action": "next"}),
     (r"^previous(?: (?:song|track))?$", "media", lambda m: {"action": "previous"}),
     (r"^lock(?: (?:the |my )?(?:screen|computer|pc|laptop))?$", "lock_screen", lambda m: {}),
+    (r"^(?:type|copy) (?!an? |me |the )(.+)$", "copy_text", lambda m: {"text": m.group(1)}),
     (r"^(?:play|put on|watch) (.+?) (?:on|from) youtube$", "play_youtube", lambda m: {"query": m.group(1)}),
     (r"^(?:youtube|search youtube for|play on youtube) (.+)$", "play_youtube", lambda m: {"query": m.group(1)}),
     (r"^(?:open|go to|visit) (?:website )?([\w-]+\.[\w.\-/]+)$", "open_website", lambda m: {"url": m.group(1)}),
@@ -250,6 +282,11 @@ DIRECT = [
 
 
 def match_direct(text):
+    # "type/copy <literal text>": keep the user's original capitalisation
+    raw = re.sub(r"^(?:hey,?\s+)?jarvis[,\s]*", "", text.strip(), flags=re.I).rstrip(" ")
+    m = re.match(r"^(?:type|copy)\s+(?!(?:an?|me|the)\s)(.+?)[.!]?$", raw, flags=re.I)
+    if m:
+        return "copy_text", {"text": m.group(1)}
     t = re.sub(r"^(?:hey,?\s+)?jarvis[,\s]*", "", text.strip().lower())
     t = re.sub(r"\s*(?:please|for me|now)\s*$", "", t.rstrip(".!? "))
     for rx, tool, build in DIRECT:
