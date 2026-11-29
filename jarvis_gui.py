@@ -45,6 +45,8 @@ except Exception:  # pragma: no cover
         return t
 
 URDU_RX = re.compile(r"[؀-ۿ]")
+# Colour emoji crash Tk on Linux (X error BadLength) -> strip them before display
+EMOJI_RX = re.compile("[\U0001F000-\U0001FFFF☀-➿️‍]")
 
 # ---------------------------------------------------------------- theme
 BG, PANEL, BORDER = "#0b1220", "#111a2e", "#1e2a44"
@@ -377,7 +379,18 @@ class App:
 
 def main():
     root = tk.Tk()
-    App(root)
+    try:
+        App(root)
+    except Exception:
+        # launched from the app menu there is no terminal: show the error instead of vanishing
+        import traceback
+        err = traceback.format_exc()
+        (HOME / "data").mkdir(exist_ok=True)
+        (HOME / "data" / "gui-crash.log").write_text(err)
+        root.withdraw()
+        messagebox.showerror("Jarvis failed to start",
+                             err.strip().splitlines()[-1] + "\n\nDetails: ~/jarvis/data/gui-crash.log")
+        os._exit(1)
     root.mainloop()
 
 
