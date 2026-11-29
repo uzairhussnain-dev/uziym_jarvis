@@ -44,13 +44,14 @@ Simple commands run instantly, with no Groq call:
 | "brightness up" / "brightness down" / "brightness 50" | screen brightness (never below 5%) |
 | "play" / "pause" / "next song" / "previous song" | media in Firefox, Spotify, VLC and similar players |
 | "lock screen" | locks the PC |
-| "type Hello World", "copy meeting at 5 PM", "write an email to my boss saying…", "… لکھو" | Jarvis writes the text and puts it on the **clipboard**. Press **Ctrl+V** where you want it. Works for Urdu too. |
+| "type Hello World", "write an email to my boss saying…", "… لکھو" | **types** the text into the window you click (2-second delay so you can click). Urdu is pasted for you (clipboard + Ctrl+V). |
+| "copy meeting at 5 PM" | puts the text on the clipboard |
 
 Natural phrasing ("make the screen a bit brighter", "how loud is it?") and Urdu go through the model, which picks the right tool. These tools are in `pc_control.py`.
 
 The `browser` tool (Playwright, needs `venv/bin/playwright install chromium`) is invisible: Jarvis uses it in the background to read web pages. Anything you want to *see* opens in Firefox.
 
-**Why paste instead of typing:** Wayland doesn't let apps type into other windows. The only ways around that are GNOME's "remote interaction" permission (declined during setup) or root-level `ydotool`. The clipboard needs neither. A hidden helper (`clip_helper.py`) keeps the copied text available until you copy something else, or for 30 minutes.
+**How typing works on Wayland:** apps aren't allowed to type into other windows, so `type_helper.py` uses GNOME's official Remote Desktop permission, limited to the **keyboard only**. You allowed it once; the permission token is saved in `data/portal_token` (mode 600, never committed). **To revoke it, delete that file.** Jarvis then falls back to copying text for you to paste. Typing waits `TYPE_DELAY=2` seconds first. When you use the GUI's Talk button, click into the target window during that time, or the text goes into Jarvis's own window.
 
 For safety, Jarvis **can't** run shell commands, delete files, shut down, or control the mouse and keyboard.
 

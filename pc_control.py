@@ -235,6 +235,41 @@ def copy_text(a):
     return "Copied. Press Ctrl+V where you want it."
 
 
+_HERE = Path(__file__).resolve().parent
+TYPE_DELAY = float(os.environ.get("TYPE_DELAY", "2"))
+
+
+def _can_type():
+    return (_HERE / "data" / "portal_token").exists() and Path("/usr/bin/python3").exists()
+
+
+def type_text(a):
+    """Type text into whichever window has focus (GNOME portal permission, granted once)."""
+    text = str(_args(a).get("text") or _args(a).get("name") or "")
+    if not text.strip():
+        return "What should I type?"
+    if not _can_type():
+        return copy_text({"text": text}) + " (Typing permission isn't set up, so I copied it instead.)"
+    latin = all(ord(c) < 0x100 or c in "\n\t" for c in text)
+    helper = str(_HERE / "type_helper.py")
+
+    def worker():
+        import time
+        time.sleep(TYPE_DELAY)                       # time to click into the target window
+        if latin:
+            subprocess.run(["/usr/bin/python3", helper, text], timeout=120,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:                                        # Urdu etc.: clipboard + Ctrl+V
+            copy_text({"text": text})
+            time.sleep(0.6)
+            subprocess.run(["/usr/bin/python3", helper, "--paste"], timeout=60,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    import threading
+    threading.Thread(target=worker, daemon=True).start()
+    return f"Typing in {TYPE_DELAY:g} seconds. Click where you want the text."
+
+
 def lock_screen(a=None):
     ok, _ = _run(["loginctl", "lock-session"])
     return "Locking the screen." if ok else "I couldn't lock the screen."
@@ -248,10 +283,10 @@ TOOLS = {
     "brightness": (brightness, 'Get or change screen brightness. Args: {"action": "get|up|down|set", "level": 0-100}'),
     "media": (media, 'Control music/video playback. Args: {"action": "play_pause|next|previous|stop"}'),
     "lock_screen": (lock_screen, "Lock the computer screen. Args: {}"),
-    "copy_text": (copy_text, 'ALWAYS use this when the user asks you to type, write, draft or copy any text for them '
-                             '(Urdu: ٹائپ کرو، لکھو، لکھ دو). Compose the text, pass it here, then tell them to '
-                             'press Ctrl+V. Args: {"text": "<the full text>"}. '
-                             'You cannot type into windows directly.'),
+    "type_text": (type_text, 'ALWAYS use this when the user asks you to type, write or draft any text for '
+                             'them (Urdu: ٹائپ کرو، لکھو، لکھ دو). Compose the full text and pass it here; it is '
+                             'typed into the window they click. Args: {"text": "<the full text>"}.'),
+    "copy_text": (copy_text, 'Copy text to the clipboard (only when the user says copy). Args: {"text": "..."}'),
     "play_youtube": (play_youtube, 'Find and PLAY a song/video on YouTube in the user\'s visible browser. '
                                    'Args: {"query": "..."} written in English/Roman letters (e.g. "Tujhe Dekha To song DDLJ"); '
                                    'add "song" if the user asked for a song. Use this (not the browser tool) '
@@ -284,9 +319,9 @@ DIRECT = [
 def match_direct(text):
     # "type/copy <literal text>": keep the user's original capitalisation
     raw = re.sub(r"^(?:hey,?\s+)?jarvis[,\s]*", "", text.strip(), flags=re.I).rstrip(" ")
-    m = re.match(r"^(?:type|copy)\s+(?!(?:an?|me|the)\s)(.+?)[.!]?$", raw, flags=re.I)
+    m = re.match(r"^(type|copy)\s+(?!(?:an?|me|the)\s)(.+?)[.!]?$", raw, flags=re.I)
     if m:
-        return "copy_text", {"text": m.group(1)}
+        return ("copy_text" if m.group(1).lower() == "copy" else "type_text"), {"text": m.group(2)}
     t = re.sub(r"^(?:hey,?\s+)?jarvis[,\s]*", "", text.strip().lower())
     t = re.sub(r"\s*(?:please|for me|now)\s*$", "", t.rstrip(".!? "))
     for rx, tool, build in DIRECT:
