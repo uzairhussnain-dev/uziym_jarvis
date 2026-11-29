@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=JARVIS
+Comment=Start Jarvis minimized at login (say "Hey Jarvis")
+Exec=~/jarvis/start-jarvis.sh --gui --minimized
+Icon=audio-input-microphone
+Terminal=false
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=10

@@ -231,7 +231,7 @@ def _registry(*a, **kw):
     reg.register("get_time", _get_time,
                  'Get the current time. Args: {"timezone": "<IANA name or country/city>"} '
                  '- e.g. {"timezone": "Asia/Kolkata"}. Omit args for the user\'s local time.')
-    for _name, (_fn, _desc) in pc_control.TOOLS.items():
+    for _name, (_fn, _desc) in {**pc_control.TOOLS, **reminders.TOOLS}.items():
         reg.register(_name, _fn, _desc)
     return reg
 
@@ -242,13 +242,15 @@ jmain.create_tools_registry = _registry
 # PC control: simple phrases ("open firefox", "volume up", "lock screen") run the tool
 # directly (instant, no Groq call). jarvise's own "open *" routes were Windows-only.
 import pc_control  # noqa: E402
+import reminders  # noqa: E402
 from brain import router as _router  # noqa: E402
 
 _orig_route = _router.CommandRouter.route
 
 
 def _route(self, user_input):
-    hit = pc_control.match_direct(user_input)
+    raw = _re.sub(r"^(?:hey,?\s+)?jarvis[,\s]*", "", user_input.strip(), flags=_re.I)
+    hit = reminders.match_direct(raw) or pc_control.match_direct(user_input)
     if hit:
         _log.info(f"PC control (direct): {hit[0]} {hit[1]}")
         return _router.RouterResult(route_type=_router.RouteType.DIRECT_TOOL, tool_name=hit[0],
@@ -310,8 +312,35 @@ class _PTT:
         self.handler._on_release_callback and self.handler._on_release_callback()
 
 
+    def cancel(self):
+        """Stop recording WITHOUT transcribing (nobody spoke during a follow-up window)."""
+        with self.lock:
+            if not self.recording:
+                return
+            self.recording = False
+        pipe = getattr(self.handler._on_press_callback, "__self__", None) if self.handler else None
+        try:
+            if pipe is not None:
+                pipe._recorder.stop()
+        except Exception:
+            pass
+        print(f"{DIM}(listening ended){RESET}", flush=True)
+        self._emit("cancelled")
+
+
 PTT = _PTT()
-SPEECH = {"until": 0.0}   # timestamp until which Jarvis is (probably) speaking
+SPEECH = {"until": 0.0, "pending": 0}   # playback end time / replies still being synthesized
+# Conversation mode: after Jarvis answers a *spoken* question it listens again for a
+# follow-up (no wake word needed). "thanks" / "that's all" ends the conversation.
+FOLLOW = {"enabled": os.environ.get("CONVERSATION_MODE", "1") == "1",
+          "voice_turn": 0.0, "pending": False}
+_END_RX = _re.compile(r"^(?:ok(?:ay)?,?\s*)?(?:thanks?(?: you)?|thank you(?: jarvis)?|that'?s all|that is all|"
+                      r"bye|goodbye|stop|nothing|no thanks|never ?mind|shukriya|شکریہ|بس|خدا حافظ|اللہ حافظ)"
+                      r"[\s.!,]*(?:jarvis)?[\s.!]*$", _re.I)
+
+
+def speaking():
+    return SPEECH["pending"] > 0 or time.time() < SPEECH["until"]
 WAKE_STATE = {"enabled": True, "running": False}   # GUI can toggle the wake word
 LEVEL = {"rms": 0.0}      # live mic level (from the wake-word stream), for the GUI meter
 
@@ -365,6 +394,7 @@ if not TEXT_ONLY:
         _orig_init(self, *a, **kw)
         if self._tts is None:
             print(f"{DIM}Kokoro TTS unavailable -> using espeak-ng{RESET}")
+        reminders.SPEAKER[0] = self.speak_streaming          # reminders are spoken aloud
 
     vp.VoicePipeline.__init__ = _vp_init
     _orig_speak = vp.VoicePipeline.speak_streaming
@@ -406,17 +436,42 @@ if not TEXT_ONLY:
             _espeak_ur(text)
 
     def _speak(self, text):
-        if text and _re.search(r"[؀-ۿ]", text):   # Urdu/Arabic script
-            threading.Thread(target=_speak_urdu, args=(self, text), daemon=True).start()
+        """Speak one reply in a tracked job so we know when Jarvis has finished talking."""
+        if not text or not text.strip():
             return
-        if self._tts is None:
-            if ESPEAK and text:
-                threading.Thread(target=subprocess.run, daemon=True,
-                                 args=([ESPEAK, "-v", "en-gb", "-s", "165", text],),
-                                 kwargs={"stdout": subprocess.DEVNULL,
-                                         "stderr": subprocess.DEVNULL}).start()
-            return
-        _orig_speak(self, text)
+        # reply to a spoken question (within the last minute) -> follow-up afterwards
+        follow = FOLLOW["enabled"] and time.time() - FOLLOW["voice_turn"] < 60
+        FOLLOW["voice_turn"] = 0.0
+        SPEECH["pending"] += 1
+
+        def job():
+            try:
+                if _re.search(r"[؀-ۿ]", text):                 # Urdu/Arabic script
+                    _speak_urdu(self, text)
+                elif self._tts is None:
+                    if ESPEAK:
+                        subprocess.run([ESPEAK, "-v", "en-gb", "-s", "165", text],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    self._speak_chunk(text)                    # Kokoro synth + play
+            finally:
+                SPEECH["pending"] -= 1
+                if follow:
+                    FOLLOW["pending"] = True
+
+        threading.Thread(target=job, daemon=True).start()
+
+    # mark spoken questions (for conversation mode); "thanks"/"that's all" ends it
+    _orig_on_tr = vp.VoicePipeline.on_transcription
+
+    def _on_transcription(self, callback):
+        def wrapped(text, confidence):
+            ended = bool(_END_RX.match((text or "").strip()))
+            FOLLOW["voice_turn"] = 0.0 if ended else time.time()
+            return callback(text, confidence)
+        return _orig_on_tr(self, wrapped)
+
+    vp.VoicePipeline.on_transcription = _on_transcription
 
     vp.VoicePipeline.speak_streaming = _speak
 
@@ -560,7 +615,7 @@ def _wake_loop():
         return
     vad = webrtcvad.Vad(2)
     CH = 1280  # 80 ms @ 16 kHz
-    state = {"armed_at": 0.0, "last_voice": 0.0, "cooldown": 0.0, "noise": 0.02}
+    state = {"armed_at": 0.0, "last_voice": 0.0, "cooldown": 0.0, "noise": 0.02, "heard": False, "wait": 5.0}
     debug = os.environ.get("WAKE_DEBUG", "0") == "1"
     while PTT.handler is None:
         time.sleep(0.2)
@@ -583,20 +638,36 @@ def _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug)
             rms = float(np.sqrt(np.mean((pcm / 32768.0) ** 2)))
             LEVEL["rms"] = rms
             if PTT.recording and state["armed_at"]:
-                # "still talking" = VAD says speech AND clearly louder than the room noise
+                # "talking" = VAD says speech AND clearly louder than the room noise
                 b = pcm.tobytes()
                 loud = rms > max(0.01, 2.5 * state["noise"])
                 if loud and any(vad.is_speech(b[i:i + 640], 16000) for i in range(0, len(b) - 639, 640)):
                     state["last_voice"] = now
-                if (now - state["last_voice"] > silence_s and now - state["armed_at"] > 1.5) \
-                        or now - state["armed_at"] > max_s:
+                    state["heard"] = True
+                done = False
+                if not state["heard"] and now - state["armed_at"] > state["wait"]:
+                    PTT.cancel()                     # nobody spoke: drop it, no transcription
+                    done = True
+                elif state["heard"] and now - state["last_voice"] > silence_s:
+                    PTT.release()                    # finished speaking -> transcribe
+                    done = True
+                elif now - state["armed_at"] > max_s:
+                    PTT.release()
+                    done = True
+                if done:
                     state["armed_at"] = 0.0
                     state["cooldown"] = now + 2.0
-                    PTT.release()
                     model.reset()
                 continue
             if not PTT.recording:   # track background noise level while idle
                 state["noise"] = 0.98 * state["noise"] + 0.02 * rms
+            # conversation mode: Jarvis just finished answering a spoken question
+            if FOLLOW["pending"] and not PTT.recording and not speaking():
+                FOLLOW["pending"] = False
+                if FOLLOW["enabled"] and PTT.press("follow-up"):
+                    state.update(armed_at=now, last_voice=now, heard=False,
+                                 wait=float(os.environ.get("FOLLOWUP_SECONDS", "6")))
+                continue
             if not WAKE_STATE["enabled"]:
                 continue
             scores = model.predict(pcm)
@@ -605,15 +676,44 @@ def _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug)
                 rms = float(np.sqrt(np.mean((pcm / 32768.0) ** 2)))
                 print(f"{DIM}[wake] score {top:.2f} (need {thresh}), mic rms {rms:.3f}{RESET}", flush=True)
                 last_dbg = now
-            if now > state["cooldown"] and now > SPEECH["until"] and top >= thresh:
+            if now > state["cooldown"] and not speaking() and top >= thresh:
                 if PTT.press("wake word"):
-                    state["armed_at"] = state["last_voice"] = now
+                    # wait up to WAKE_WAIT_SECONDS for you to start speaking after "Hey Jarvis"
+                    state.update(armed_at=now, last_voice=now, heard=False,
+                                 wait=float(os.environ.get("WAKE_WAIT_SECONDS", "5")))
                 model.reset()
 
 
 if WAKE and not TEXT_ONLY:
     threading.Thread(target=_wake_loop, daemon=True).start()
 
+
+# ---------------------------------------------------------------- single instance
+_LOCK_FD = [None]
+
+
+def acquire_instance_lock():
+    """Only one Jarvis may listen at a time (autostart + a manual start would double-answer)."""
+    if os.environ.get("JARVIS_ALLOW_MULTI") == "1":
+        return True
+    import fcntl
+    (HOME / "data").mkdir(exist_ok=True)
+    fd = open(HOME / "data" / "jarvis.lock", "w")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fd.close()
+        return False
+    fd.write(str(os.getpid()))
+    fd.flush()
+    _LOCK_FD[0] = fd
+    return True
+
+
 if __name__ == "__main__":
+    if not acquire_instance_lock():
+        sys.exit("Jarvis is already running (maybe started at login). Close it first, "
+                 "or find it in the dock / Alt+Tab.")
+    reminders.start()
     print(f"{DIM}Provider: Groq | model: {GROQ_MODEL} | key: loaded (hidden){RESET}")
     jmain.main()

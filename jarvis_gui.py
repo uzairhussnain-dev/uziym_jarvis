@@ -28,6 +28,7 @@ from dotenv import dotenv_values  # noqa: E402
 _conf = dotenv_values(HOME / "jarvis.conf")
 WAKE_DEFAULT = (_conf.get("WAKE_WORD_ENABLED") or "1") == "1"
 os.environ["WAKE_WORD_ENABLED"] = "1"          # always start the listener; GUI toggles it
+GUI_ARGS = sys.argv[1:]                         # e.g. --minimized (saved before we reset argv)
 sys.argv = [str(HOME / "jarvis_groq.py")]       # voice mode
 import jarvis_groq as J  # noqa: E402  (applies all patches; does not start the CLI)
 
@@ -46,7 +47,7 @@ except Exception:  # pragma: no cover
 
 URDU_RX = re.compile(r"[؀-ۿ]")
 # Colour emoji crash Tk on Linux (X error BadLength) -> strip them before display
-EMOJI_RX = re.compile("[\U0001F000-\U0001FFFF☀-➿️‍]")
+EMOJI_RX = re.compile("[\U0001F000-\U0001FFFF\u2300-\u23FF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
 
 # ---------------------------------------------------------------- theme
 BG, PANEL, BORDER = "#0b1220", "#111a2e", "#1e2a44"
@@ -170,7 +171,9 @@ class App:
         self.state = "Starting"
         self.transcribing_until = 0.0
         self.phase = 0.0
+        self.listen_source = ""
         J.PTT.listeners.append(self._on_ptt)
+        J.reminders.LISTENERS.append(lambda text: self.q.put(("sys", text)))
 
         root.title("J.A.R.V.I.S")
         root.geometry("760x640")
@@ -236,7 +239,9 @@ class App:
         self.wake_var = tk.BooleanVar(value=WAKE_DEFAULT)
         self.speak_var = tk.BooleanVar(value=True)
         J.WAKE_STATE["enabled"] = WAKE_DEFAULT
+        self.conv_var = tk.BooleanVar(value=J.FOLLOW["enabled"])
         for text, var, cmd in [("Wake word “Hey Jarvis”", self.wake_var, self._wake_toggle),
+                               ("Conversation mode", self.conv_var, self._conv_toggle),
                                ("Speak typed answers", self.speak_var, None)]:
             tk.Checkbutton(opt, text=text, variable=var, command=cmd, bg=BG, fg=MUTED,
                            selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
@@ -293,9 +298,16 @@ class App:
     def _wake_toggle(self):
         J.WAKE_STATE["enabled"] = self.wake_var.get()
 
+    def _conv_toggle(self):
+        J.FOLLOW["enabled"] = self.conv_var.get()
+
     def _on_ptt(self, event, source):          # called from audio threads
         if event == "processing":
             self.transcribing_until = time.time() + 6
+        elif event == "cancelled":
+            self.transcribing_until = 0
+        elif event == "listening":
+            self.listen_source = source
 
     def quit(self):
         try:
@@ -338,11 +350,12 @@ class App:
                 self.state = "Thinking"
             elif now < self.transcribing_until:
                 self.state = "Transcribing"
-            elif now < J.SPEECH["until"]:
+            elif J.speaking():
                 self.state = "Speaking"
             else:
                 self.state = "Ready"
-        label = {"Starting": "Starting…", "Ready": "Ready", "Listening": "Listening… (click Talk to stop)",
+        label = {"Starting": "Starting…", "Ready": "Ready", "Listening": ("Listening for a follow-up… (just keep talking)" if self.listen_source == "follow-up"
+                              else "Listening… (click Talk to stop)"),
                  "Transcribing": "Understanding…", "Thinking": "Thinking…", "Speaking": "Speaking… (Esc to stop)",
                  "Error": "Error — see message"}[self.state]
         color = STATE_COLOR[self.state]
@@ -379,8 +392,17 @@ class App:
 
 def main():
     root = tk.Tk()
+    if not J.acquire_instance_lock():
+        root.withdraw()
+        messagebox.showinfo("Jarvis is already running",
+                            "Jarvis is already running (it starts automatically at login).\n\n"
+                            "Find its window in the dock or with Alt+Tab.")
+        os._exit(0)
+    J.reminders.start()
     try:
         App(root)
+        if "--minimized" in GUI_ARGS:
+            root.after(1500, root.iconify)
     except Exception:
         # launched from the app menu there is no terminal: show the error instead of vanishing
         import traceback

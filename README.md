@@ -31,6 +31,23 @@ There is also a **JARVIS** entry in your app menu (`~/.local/share/applications/
 
 Spoken questions get spoken answers. Typed questions get text answers.
 
+## Reminders, timers, conversation mode, start at login
+
+**Reminders and timers.** When one is due, Jarvis shows a desktop notification, plays an alarm and says it out loud. Reminders are saved in `data/reminders.json`, so they survive restarts; any that came due while the laptop was off are announced at the next start.
+
+| Say | Does |
+|---|---|
+| "remind me in 20 minutes to call Ali" / "remind me to drink water in 1 hour" | reminder after a delay |
+| "remind me at 5:30 pm to pray Maghrib" / "remind me tomorrow at 9am to submit the report" | reminder at a time |
+| "set a timer for 5 minutes" / "10 minute timer" | countdown |
+| "what are my reminders" / "cancel all reminders" / "cancel reminder about Ali" | list / cancel |
+| anything else ("remind me before Asr", Urdu) | the model works out the time |
+
+**Conversation mode** (`CONVERSATION_MODE=1`, GUI checkbox). After Jarvis answers a *spoken* question, it keeps listening for `FOLLOWUP_SECONDS=6` seconds for a follow-up, with no "Hey Jarvis" needed. It remembers the context ("And what about Germany?"). Saying "thanks", "that's all", "bye", "بس" or "شکریہ" ends the conversation; staying silent ends it too.
+
+**Start at login.** `~/.config/autostart/jarvis.desktop` (copy: `jarvis-autostart.desktop.example`) starts the GUI minimized 10 s after login. Only one Jarvis can run at a time: if it's already running, opening it again just tells you so.
+- To turn off start at login: delete `~/.config/autostart/jarvis.desktop`, or switch it off under GNOME Tweaks → Startup Applications.
+
 ## Voice commands for your PC
 
 Simple commands run instantly, with no Groq call:
@@ -82,7 +99,7 @@ For the app-menu entry, copy `jarvis.desktop.example` to `~/.local/share/applica
 | Groq API key (mode 600, only you can read it) | `~/jarvis/.env` |
 | Settings that are not secret (model, wake word, voice, STT size) | `~/jarvis/jarvis.conf` |
 | Kokoro TTS model and voices | `~/jarvis/models/kokoro/` |
-| Launcher, wrapper, GUI, PC-control tools, self-test | `start-jarvis.sh`, `jarvis_groq.py`, `jarvis_gui.py`, `pc_control.py`, `selftest.py` |
+| Launcher, wrapper, GUI, PC control, reminders, self-test | `start-jarvis.sh`, `jarvis_groq.py`, `jarvis_gui.py`, `pc_control.py`, `reminders.py`, `selftest.py` |
 | Memory and logs, created by jarvise | `~/jarvis/data/` (`jarvis.log`, `MEMORY.md`, `chromadb/`) |
 
 ### Why there is a wrapper (`jarvis_groq.py`)
