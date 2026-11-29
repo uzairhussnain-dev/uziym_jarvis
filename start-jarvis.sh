@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch JARVIS (jarvise + Groq). Options: --text-only --wake --verbose --models --check
+# Launch JARVIS (jarvise + Groq). Options: --gui --text-only --wake --verbose --models --check
 set -euo pipefail
 J="$HOME/jarvis"
 cd "$J"
@@ -17,5 +17,6 @@ for m in sorted(x["id"] for x in r.json()["data"]): print(m)
 PY
     ;;
   --check) exec python "$J/selftest.py" ;;
+  --gui)   exec python "$J/jarvis_gui.py" ;;
 esac
 exec python "$J/jarvis_groq.py" "$@"

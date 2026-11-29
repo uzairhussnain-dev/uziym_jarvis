@@ -4,6 +4,16 @@ A voice assistant. Your speech is turned into text on this laptop (faster-whispe
 
 ## Start it
 
+**Window (GUI):** click **JARVIS** in the app menu, or run `~/jarvis/start-jarvis.sh --gui`.
+- **Talk** button, **F2** or **Ctrl+Space:** start talking; press again to stop.
+- **"Hey Jarvis":** wake word. You can switch it off with the checkbox.
+- **Type and press Enter:** text question. "Speak typed answers" controls whether typed answers are read aloud.
+- **Esc or "Stop speaking":** interrupt Jarvis.
+- **The glowing orb shows Jarvis's state:** cyan means ready or speaking, green means listening, amber means thinking. Urdu messages are shown right-to-left.
+- **Confirmations:** anything risky (writing files, running code) opens a pop-up asking your permission.
+
+**Terminal:**
+
 ```bash
 ~/jarvis/start-jarvis.sh              # voice + text: say "hey jarvis" OR press Enter to talk
 ~/jarvis/start-jarvis.sh --text-only  # keyboard only, no mic or speaker
@@ -45,7 +55,7 @@ sudo apt install -y python3-venv portaudio19-dev espeak-ng ffmpeg
 git clone https://github.com/uzairhussnain-dev/uziym_jarvis.git ~/jarvis && cd ~/jarvis
 python3 -m venv venv
 venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
-venv/bin/pip install "jarvise[all]==1.1.0" edge-tts
+venv/bin/pip install "jarvise[all]==1.1.0" edge-tts arabic-reshaper python-bidi
 venv/bin/pip install --no-deps openwakeword==0.6.0
 venv/bin/python -c "import openwakeword.utils as u; u.download_models(model_names=['hey_jarvis'])"
 mkdir -p models/kokoro && cd models/kokoro && for f in kokoro-v1.0.int8.onnx voices-v1.0.bin; do curl -fLO https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/$f; done; cd ~/jarvis
@@ -64,7 +74,7 @@ For the app-menu entry, copy `jarvis.desktop.example` to `~/.local/share/applica
 | Groq API key (mode 600, only you can read it) | `~/jarvis/.env` |
 | Settings that are not secret (model, wake word, voice, STT size) | `~/jarvis/jarvis.conf` |
 | Kokoro TTS model and voices | `~/jarvis/models/kokoro/` |
-| Launcher, wrapper, self-test | `start-jarvis.sh`, `jarvis_groq.py`, `selftest.py` |
+| Launcher, wrapper, GUI, PC-control tools, self-test | `start-jarvis.sh`, `jarvis_groq.py`, `jarvis_gui.py`, `pc_control.py`, `selftest.py` |
 | Memory and logs, created by jarvise | `~/jarvis/data/` (`jarvis.log`, `MEMORY.md`, `chromadb/`) |
 
 ### Why there is a wrapper (`jarvis_groq.py`)

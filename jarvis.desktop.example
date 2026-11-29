@@ -1,8 +1,9 @@
 [Desktop Entry]
 Type=Application
 Name=JARVIS
-Comment=Voice assistant (jarvise + Groq)
-Exec=~/jarvis/start-jarvis.sh
+Comment=Voice assistant (Groq) — say "Hey Jarvis"
+Exec=~/jarvis/start-jarvis.sh --gui
 Icon=audio-input-microphone
-Terminal=true
+Terminal=false
 Categories=Utility;
+StartupWMClass=Tk

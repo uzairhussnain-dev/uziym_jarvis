@@ -272,6 +272,14 @@ class _PTT:
         self.handler = None
         self.recording = False
         self.lock = threading.Lock()
+        self.listeners = []          # GUI hooks: fn(event, source) for "listening"/"processing"
+
+    def _emit(self, event, source=""):
+        for fn in list(self.listeners):
+            try:
+                fn(event, source)
+            except Exception:
+                pass
 
     def press(self, source="enter"):
         with self.lock:
@@ -281,6 +289,7 @@ class _PTT:
         print(f"\n{CYAN}🎙  Listening ({source})… "
               f"{'press ENTER to stop' if source == 'enter' else 'stop talking to finish'}{RESET}",
               flush=True)
+        self._emit("listening", source)
         cb = self.handler._on_press_callback
         pipe = getattr(cb, "__self__", None)          # the VoicePipeline instance
         if pipe is not None and hasattr(pipe, "stop_speaking"):
@@ -297,11 +306,14 @@ class _PTT:
                 return
             self.recording = False
         print(f"{DIM}… processing{RESET}", flush=True)
+        self._emit("processing")
         self.handler._on_release_callback and self.handler._on_release_callback()
 
 
 PTT = _PTT()
 SPEECH = {"until": 0.0}   # timestamp until which Jarvis is (probably) speaking
+WAKE_STATE = {"enabled": True, "running": False}   # GUI can toggle the wake word
+LEVEL = {"rms": 0.0}      # live mic level (from the wake-word stream), for the GUI meter
 
 if not TEXT_ONLY:
     sys.modules.setdefault("keyboard", type(sys)("keyboard"))   # never import the root-only lib
@@ -561,6 +573,7 @@ def _wake_loop():
 
 def _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug):
     with sd.InputStream(samplerate=16000, channels=1, dtype="int16", blocksize=CH) as st:
+        WAKE_STATE["running"] = True
         print(f"{DIM}👂 Wake word listening (threshold {thresh}){RESET}", flush=True)
         last_dbg = 0.0
         while True:
@@ -568,6 +581,7 @@ def _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug)
             pcm = pcm[:, 0]
             now = time.time()
             rms = float(np.sqrt(np.mean((pcm / 32768.0) ** 2)))
+            LEVEL["rms"] = rms
             if PTT.recording and state["armed_at"]:
                 # "still talking" = VAD says speech AND clearly louder than the room noise
                 b = pcm.tobytes()
@@ -583,6 +597,8 @@ def _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug)
                 continue
             if not PTT.recording:   # track background noise level while idle
                 state["noise"] = 0.98 * state["noise"] + 0.02 * rms
+            if not WAKE_STATE["enabled"]:
+                continue
             scores = model.predict(pcm)
             top = max(scores.values())
             if debug and top >= 0.1 and now - last_dbg > 0.3:
@@ -598,5 +614,6 @@ def _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug)
 if WAKE and not TEXT_ONLY:
     threading.Thread(target=_wake_loop, daemon=True).start()
 
-print(f"{DIM}Provider: Groq | model: {GROQ_MODEL} | key: loaded (hidden){RESET}")
-jmain.main()
+if __name__ == "__main__":
+    print(f"{DIM}Provider: Groq | model: {GROQ_MODEL} | key: loaded (hidden){RESET}")
+    jmain.main()
