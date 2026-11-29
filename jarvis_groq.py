@@ -400,40 +400,112 @@ if not TEXT_ONLY:
     _orig_speak = vp.VoicePipeline.speak_streaming
     ESPEAK = shutil.which("espeak-ng") or shutil.which("espeak")
 
-    URDU_VOICE = os.environ.get("URDU_VOICE", "ur-PK-AsadNeural")   # or ur-PK-UzmaNeural, espeak
+    # Urdu voice (Microsoft neural via edge-tts, online). ur-IN-GulNeural is far more
+    # reliable than ur-PK-Uzma/Asad. Pitch/rate make it sound "cute".
+    URDU_VOICE = os.environ.get("URDU_VOICE", "ur-IN-GulNeural")
+    URDU_PITCH = os.environ.get("URDU_PITCH", "+32Hz")
+    URDU_RATE = os.environ.get("URDU_RATE", "+10%")
+    MIXED_EN_VOICE = os.environ.get("URDU_ENGLISH_VOICE", "en-IN-NeerjaNeural")  # English words inside Urdu
 
     def _espeak_ur(text):
         if ESPEAK:
             subprocess.run([ESPEAK, "-v", "ur", "-s", "150", text],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    def _espeak_audio(text, voice):
+        """espeak-ng -> float32 @24 kHz (fallback for a single failed segment)."""
+        import numpy as np
+        out = subprocess.run([ESPEAK, "-v", voice, "-s", "150", "--stdout", text],
+                             capture_output=True, timeout=30).stdout
+        a, sr = _sf.read(_io.BytesIO(out), dtype="float32")
+        if sr != 24000:
+            import librosa
+            a = librosa.resample(a, orig_sr=sr, target_sr=24000).astype(np.float32)
+        return a
+
+    _UR_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+    _LATIN_RX = _re.compile(r"[A-Za-z][A-Za-z0-9'&.\- ]*[A-Za-z0-9]|[A-Za-z]")
+
+    def _urdu_segments(text):
+        """Split mixed text into (lang, chunk). The Urdu voice rejects Latin words,
+        Western digits and symbols like + ( ) -> speak those parts in English."""
+        text = _re.sub(r"[()\[\]{}\"“”*_#=<>|\\/~^`]", " ", text).replace("+", " plus ")
+        segs, pos = [], 0
+        for m in _LATIN_RX.finditer(text):
+            if m.start() > pos:
+                segs.append(("ur", text[pos:m.start()]))
+            segs.append(("en", m.group(0)))
+            pos = m.end()
+        segs.append(("ur", text[pos:]))
+        out = []
+        for lang, chunk in segs:
+            if lang == "ur":
+                chunk = chunk.translate(_UR_DIGITS)
+            chunk = _re.sub(r"\s+", " ", chunk).strip(" ،,")
+            if _re.search(r"[\w؀-ۿ]", chunk):
+                out.append((lang, chunk))
+        return out
+
     def _speak_urdu(pipe, text):
-        """Urdu reply -> Microsoft neural voice (edge-tts, online); espeak-ng fallback."""
+        """Urdu reply -> cute neural voice, English words in a matching English voice,
+        3 retries per piece; only a piece that still fails falls back to espeak-ng."""
         if URDU_VOICE == "espeak":
             return _espeak_ur(text)
+        import asyncio
+        import numpy as np
         try:
-            import asyncio
             import edge_tts
-            import numpy as np
+        except Exception:
+            return _espeak_ur(text)
 
-            async def _synth():
-                buf = bytearray()
-                async for ch in edge_tts.Communicate(text, URDU_VOICE).stream():
-                    if ch["type"] == "audio":
-                        buf.extend(ch["data"])
-                return bytes(buf)
+        async def _synth(chunk, voice):
+            buf = bytearray()
+            async for ch in edge_tts.Communicate(chunk, voice, pitch=URDU_PITCH,
+                                                 rate=URDU_RATE).stream():
+                if ch["type"] == "audio":
+                    buf.extend(ch["data"])
+            return bytes(buf)
 
-            mp3 = asyncio.run(_synth())
-            audio, sr = _sf.read(_io.BytesIO(mp3), dtype="float32")
-            if audio.ndim > 1:
-                audio = audio.mean(axis=1)
-            if sr != 24000:
-                import librosa
-                audio = librosa.resample(audio, orig_sr=sr, target_sr=24000).astype(np.float32)
-            pipe._audio_output.play(audio, wait=False)   # same output: Enter can interrupt
-        except Exception as e:
-            _log.warning(f"Urdu neural TTS failed ({e}); using espeak-ng")
-            _espeak_ur(text)
+        async def _one(chunk, voice):
+            for attempt in range(3):
+                try:
+                    return await asyncio.wait_for(_synth(chunk, voice), timeout=8)
+                except Exception as e:
+                    _log.info(f"Urdu TTS attempt {attempt + 1} failed for {chunk!r}: {type(e).__name__}")
+                    await asyncio.sleep(0.4 * (attempt + 1))
+            return None
+
+        segs = _urdu_segments(text)
+
+        async def _all():   # synthesize all pieces in parallel
+            return await asyncio.gather(*[_one(c, URDU_VOICE if lang == "ur" else MIXED_EN_VOICE)
+                                          for lang, c in segs])
+
+        mp3s = asyncio.run(_all())
+        parts, gap = [], np.zeros(int(24000 * 0.08), dtype=np.float32)
+        for (lang, chunk), mp3 in zip(segs, mp3s):
+            audio = None
+            if mp3:
+                try:
+                    a, sr = _sf.read(_io.BytesIO(mp3), dtype="float32")
+                    if a.ndim > 1:
+                        a = a.mean(axis=1)
+                    if sr != 24000:
+                        import librosa
+                        a = librosa.resample(a, orig_sr=sr, target_sr=24000).astype(np.float32)
+                    audio = a
+                except Exception:
+                    audio = None
+            if audio is None and ESPEAK:
+                _log.warning(f"Urdu neural TTS failed for {chunk!r}; espeak for this part")
+                try:
+                    audio = _espeak_audio(chunk, "ur" if lang == "ur" else "en")
+                except Exception:
+                    audio = None
+            if audio is not None:
+                parts += [audio, gap]
+        if parts:
+            pipe._audio_output.play(np.concatenate(parts), wait=False)   # Enter can interrupt
 
     def _speak(self, text):
         """Speak one reply in a tracked job so we know when Jarvis has finished talking."""
