@@ -12,7 +12,7 @@ model = conf.get("GROQ_MODEL") or "qwen/qwen3.8-27b"
 ok = lambda m: print(f"  [PASS] {m}")
 bad = lambda m: print(f"  [FAIL] {m}")
 skip = lambda m: print(f"  [SKIP] {m}")
-only = sys.argv[1:] or ["env", "groq", "tts", "mic", "wake"]
+only = sys.argv[1:] or ["env", "groq", "tts", "mic", "wake", "net", "prayer", "desktop"]
 
 if "env" in only:
     print("1. secrets file")
@@ -25,13 +25,19 @@ if "env" in only:
     (ok if key else bad)("GROQ_API_KEY present" + (f" (len {len(key)}, gsk_ prefix: {key.startswith('gsk_')})" if key else ""))
 
 if "groq" in only:
-    print(f"2. Groq text query via jarvise CloudProvider (model {model})")
+    print(f"2. Groq text query (model {model}, backup {conf.get('BACKUP_MODEL') or 'openai/gpt-oss-120b'})")
     try:
-        from brain.providers.cloud import CloudProvider
+        for k, v in conf.items():
+            if v is not None:
+                os.environ.setdefault(k, v)
+        import groq_llm
         t = time.time()
-        r = CloudProvider("groq", key, model).chat(
-            [{"role": "user", "content": "Reply with exactly: JARVIS online."}], temperature=0)
-        ok(f"{r['message']['content'].strip()!r} in {time.time()-t:.2f}s")
+        text, used = groq_llm.chat([{"role": "user", "content": "Reply with exactly: Fatima online."}],
+                                   temperature=0, max_tokens=20)
+        if used in ("offline", "limit", "error"):
+            bad(f"{text}")
+        else:
+            ok(f"{text.strip()!r} from {used} in {time.time() - t:.2f}s")
     except Exception as e:
         msg = str(e).replace(key, "***") if key else str(e)
         bad(f"Groq request failed: {msg[:300]}")
@@ -83,3 +89,62 @@ if "wake" in only:
         ok(f"loaded {list(m.models)}")
     except Exception as ex:
         bad(f"openWakeWord: {ex}")
+
+if "net" in only:
+    print("6. internet sources (weather, news, cricket, currency)")
+    for k, v in conf.items():
+        if v is not None:
+            os.environ.setdefault(k, v)
+    try:
+        import daily_info as D
+        for name, fn, want in [("weather", lambda: D.weather({}), "degrees"),
+                               ("news (Dawn)", lambda: D.news({"count": 1}), "Dawn"),
+                               ("news (BBC Urdu)", lambda: D.news({"language": "ur", "count": 1}), "1."),
+                               ("cricket", lambda: D.cricket({}), ""),
+                               ("currency", lambda: D.currency({}), "rupees")]:
+            t = time.time()
+            out = fn()
+            good = want in out and "couldn't" not in out
+            (ok if good else bad)(f"{name}: {out.splitlines()[0][:90]!r} ({time.time() - t:.1f}s)")
+    except Exception as ex:
+        bad(f"daily_info: {ex}")
+
+if "prayer" in only:
+    print("7. prayer times (calculated on this laptop)")
+    for k, v in conf.items():
+        if v is not None:
+            os.environ.setdefault(k, v)
+    try:
+        import daily_info as D
+        from datetime import date
+        c = D.home_city()
+        t = D.prayer_times_for(date.today(), c)
+        ok(f"{c['name']} ({os.environ.get('PRAYER_METHOD', 'karachi')}, {os.environ.get('PRAYER_ASR', 'hanafi')}): "
+           + ", ".join(f"{D.PRETTY[k]} {v.strftime('%H:%M')}" for k, v in t.items()))
+    except Exception as ex:
+        bad(f"prayer times: {ex}")
+
+if "desktop" in only:
+    print("8. desktop integration")
+    (ok if (HOME / "data" / "portal_token").exists() else bad)(
+        "keyboard permission (typing, dictation, browser keys, screenshot)"
+        + ("" if (HOME / "data" / "portal_token").exists() else ": missing - say 'type hello' once and click Allow"))
+    keys = subprocess.run(["gsettings", "get", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings"],
+                          capture_output=True, text=True).stdout
+    (ok if "uziym-talk" in keys else bad)("shortcuts Super+J / Super+Shift+J"
+                                          + ("" if "uziym-talk" in keys else ": run start-jarvis.sh --hotkey-install"))
+    host = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path",
+                           "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.NameHasOwner",
+                           "org.kde.StatusNotifierWatcher"], capture_output=True, text=True).stdout
+    (ok if "true" in host else skip)("top-bar icon host (AppIndicators extension)" + (
+        "" if "true" in host else ": not active - gnome-extensions enable ubuntu-appindicators@ubuntu.com"))
+    try:
+        import socket
+        so = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        so.settimeout(3)
+        so.connect(str(HOME / "data" / "jarvis.sock"))
+        so.sendall(b"ping")
+        ok(f"Uziym is running (hotkey socket answered {so.recv(20).decode()!r})")
+        so.close()
+    except OSError:
+        skip("Uziym is not running right now")

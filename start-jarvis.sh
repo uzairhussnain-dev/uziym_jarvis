@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Launch JARVIS (jarvise + Groq). Options: --gui --text-only --wake --verbose --models --check
+# Launch Uziym / Fatima (jarvise + Groq).
+# Options: --gui --text-only --wake --verbose --models --check --hotkey-install --hotkey-remove
 set -euo pipefail
 J="$HOME/jarvis"
 cd "$J"
@@ -16,7 +17,9 @@ r.raise_for_status()
 for m in sorted(x["id"] for x in r.json()["data"]): print(m)
 PY
     ;;
-  --check) exec python "$J/selftest.py" ;;
+  --check) shift; exec python "$J/selftest.py" "$@" ;;   # e.g. --check net prayer
   --gui)   shift; exec python "$J/jarvis_gui.py" "$@" ;;
+  --hotkey-install) exec /usr/bin/python3 "$J/hotkey.py" --install ;;   # Super+J, Super+Shift+J
+  --hotkey-remove)  exec /usr/bin/python3 "$J/hotkey.py" --remove ;;
 esac
 exec python "$J/jarvis_groq.py" "$@"

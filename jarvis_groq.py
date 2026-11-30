@@ -6,27 +6,29 @@ What it changes vs. plain `jarvise --way`:
   * Groq is selected non-interactively: key from ~/jarvis/.env (or an exported
     GROQ_API_KEY), model from ~/jarvis/jarvis.conf. The key is never printed and
     jarvise's own "save key to ./.env" step is bypassed.
-  * Push-to-talk without root: jarvise uses the `keyboard` lib (global /dev/input
-    hook -> needs root on Linux, and fires on every Space/Enter in every app).
-    Replaced with: press ENTER on an empty line to start talking, ENTER again to stop.
-  * Optional wake word ("hey jarvis", openWakeWord, runs locally) with
-    silence-based end-of-speech detection.  Enable with --wake or WAKE_WORD_ENABLED=1.
-  * TTS model files are read from ~/jarvis/models/kokoro; if Kokoro can't load,
-    replies are spoken with espeak-ng instead of staying silent.
+  * Backup brain: if the main model is rate-limited, a second Groq model answers.
+  * Push-to-talk without root (Enter), "Hey Fatima" wake word, conversation mode,
+    a global hotkey (via a small local control socket), and dictation mode.
+  * Voices: Kokoro (offline) or Groq Orpheus for English, Microsoft neural for Urdu.
+  * Extra tools: PC control, reminders, weather, prayer times, news, cricket,
+    currency, lists, memory, WhatsApp, selected text, files, battery, Bluetooth.
 
 Usage:  start-jarvis.sh [--text-only] [--wake] [--verbose] [--disable-router]
 """
 import builtins
+import json
 import os
 import shutil
 import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 HOME = Path(__file__).resolve().parent          # ~/jarvis
 os.chdir(HOME)                                  # jarvise uses ./data relative paths
+sys.path.insert(0, str(HOME))
 
 from dotenv import dotenv_values  # noqa: E402
 
@@ -49,6 +51,9 @@ argv = [a for a in argv if a != "--wake"]
 TEXT_ONLY = "--text-only" in argv
 sys.argv = [sys.argv[0], "--way", *argv]        # --way => cloud provider path
 
+import settings  # noqa: E402
+import groq_llm  # noqa: E402
+
 # ---------------------------------------------------------------- import jarvise
 import main as jmain  # noqa: E402  (jarvise's top-level module)
 
@@ -65,105 +70,38 @@ APP_NAME = os.environ.get("APP_NAME", "Uziym").strip()
 GREETING = os.environ.get("GREETING", f"Hello, I am {ASSISTANT_NAME}, your Jarvis.").strip()
 # names that wake her (besides "hey jarvis"), e.g. WAKE_NAMES=fatima
 WAKE_NAMES = [n.strip().lower() for n in os.environ.get("WAKE_NAMES", ASSISTANT_NAME).split(",") if n.strip()]
-import re as _re_mod  # noqa: E402
-_NAMES_RX = "|".join(["jarvis"] + [_re_mod.escape(n) for n in WAKE_NAMES])
-NAME_PREFIX_RX = _re_mod.compile(rf"^\s*(?:(?:hey|hi|hello|ok(?:ay)?),?\s+)?(?:{_NAMES_RX})\b[\s,.!]*", _re_mod.I)
+import re as _re  # noqa: E402
+_re_mod = _re
+_NAMES_RX = "|".join(["jarvis"] + [_re.escape(n) for n in WAKE_NAMES])
+NAME_PREFIX_RX = _re.compile(rf"^\s*(?:(?:hey|hi|hello|ok(?:ay)?),?\s+)?(?:{_NAMES_RX})\b[\s,.!]*", _re.I)
 
 import brain.prompt_builder as _pb  # noqa: E402
 _pb.SYSTEM_PROMPT = _pb.SYSTEM_PROMPT.replace(
     "You are JARVIS, a helpful AI assistant.",
     f"You are {ASSISTANT_NAME}, the user's friendly female AI voice assistant - their personal "
-    f"'Jarvis' (the app is called {APP_NAME}). If asked your name, say you are {ASSISTANT_NAME}.")
+    f"'Jarvis' (the app is called {APP_NAME}). If asked your name, say you are {ASSISTANT_NAME}.").replace(
+    "Available: search_web, get_time, get_date, browser, filesystem, execute_code, remember, recall, "
+    "google_calendar, google_email, calendar_email, research, multi_agent, planner",
+    "The available tools are listed at the end of the user's message. Use a tool only when needed.")
 
-# ---------------------------------------------------------------- Groq provider fixes
-# jarvise describes tools in the prompt and expects text like
-#   Action: tool_name: {"param": "value"}
-# gpt-oss models instead emit *native* tool calls, which Groq rejects with
-# code "tool_use_failed" (in-stream for voice, HTTP 400 for text) -> jarvise saw an
-# empty reply and stayed silent. We translate the attempted call into jarvise's
-# text format. Also: decode the SSE stream as UTF-8 (requests assumed Latin-1),
-# and surface any other Groq error as a spoken/printed message instead of silence.
-import json as _json  # noqa: E402
-import requests as _requests  # noqa: E402
+# ---------------------------------------------------------------- Groq provider
+# jarvise describes tools in the prompt and expects text like  Action: tool_name: {"param": "value"}
+# groq_llm.chat(): UTF-8, 429 handling, native-tool-call translation, BACKUP_MODEL, offline message.
 from loguru import logger as _log  # noqa: E402
 from brain.providers import cloud as _cloud  # noqa: E402
 
-
-def _err_to_text(err: dict) -> str:
-    if err.get("code") == "tool_use_failed" and err.get("failed_generation"):
-        try:
-            call = _json.loads(err["failed_generation"])
-            if isinstance(call, list):
-                call = call[0]
-            name = str(call.get("name", "")).split(".")[-1]   # "functions.web_search" -> web_search
-            args = call.get("arguments", call.get("parameters", {}))
-            if isinstance(args, str):
-                args = _json.loads(args or "{}")
-            if name:
-                _log.info(f"Translated native tool call -> Action: {name}")
-                return f"Action: {name}: {_json.dumps(args)}"
-        except Exception:
-            pass
-    msg = err.get("message", "unknown error")
-    _log.error(f"Groq error: {msg}")
-    return f"Sorry, Groq returned an error: {msg[:160]}"
-
-
-import re as _re  # noqa: E402
-import time as _time  # noqa: E402
+REPLY_STYLE = os.environ.get("REPLY_STYLE",
+                             "Reply in the same language the user used (if they speak Urdu, answer in Urdu "
+                             "script). Keep answers short: 1-2 sentences, because they are spoken aloud. "
+                             "Never use emoji.")
 
 
 def _chat(self, messages, model=None, temperature=0.7):
-    """Non-streaming Groq call with 429 retry, UTF-8, native-tool-call translation."""
-    # Groq free tier: qwen has a 1000 *output*-tokens/minute limit and counts max_tokens
-    # against it -> without a cap one request is "too large" (429). Also disable qwen's
-    # thinking: it wastes tokens and makes qwen emit <tool_call> instead of ReAct text.
-    payload = {"model": model or self._model, "messages": messages, "temperature": temperature,
-               "max_tokens": int(os.environ.get("GROQ_MAX_TOKENS", "350"))}
-    if payload["model"].startswith("qwen/"):
-        payload["reasoning_effort"] = "none"
-    style = os.environ.get("REPLY_STYLE",
-                           "Reply in the same language the user used (if they speak Urdu, "
-                           "answer in Urdu script). Keep answers short: 1-2 sentences, "
-                           "because they are spoken aloud. Never use emoji.")
-    if style and messages and messages[0].get("role") == "system":
-        payload["messages"] = [{**messages[0], "content": messages[0]["content"] + "\n\n" + style},
-                               *messages[1:]]
-    r = None
-    for attempt in range(4):
-        try:
-            r = self._session.post(f"{self._base_url}/chat/completions", json=payload, timeout=120)
-        except _requests.exceptions.RequestException as e:
-            _log.error(f"Groq request failed: {e}")
-            return {"message": {"content": "Sorry, I couldn't reach Groq. Check the internet connection."}}
-        if r.status_code == 429 and attempt < 3:
-            try:
-                wait = float(r.headers.get("retry-after") or 0)
-            except ValueError:
-                wait = 0
-            wait = min(max(wait, 2.0 * (attempt + 1)), 15)
-            _log.warning(f"Groq rate limit (429) - retrying in {wait:.0f}s")
-            _time.sleep(wait)
-            continue
-        break
-    if r.status_code != 200:
-        try:
-            err = r.json().get("error", {})
-        except Exception:
-            err = {"message": f"HTTP {r.status_code}"}
-        if r.status_code == 429:
-            err["message"] = "rate limit reached (HTTP 429). Wait a minute, or change GROQ_MODEL."
-        return {"message": {"content": _err_to_text(err)}}
-    r.encoding = "utf-8"
-    msg = (r.json().get("choices") or [{}])[0].get("message") or {}
-    content = msg.get("content") or ""
-    if not content.strip() and msg.get("tool_calls"):
-        fn = msg["tool_calls"][0].get("function", {})
-        content = _err_to_text({"code": "tool_use_failed", "failed_generation":
-                                _json.dumps({"name": fn.get("name"),
-                                             "arguments": fn.get("arguments") or "{}"})})
-    content = _re.sub(r"<think>.*?</think>", "", content, flags=_re.S).strip()
-    return {"message": {"content": content}}
+    if REPLY_STYLE and messages and messages[0].get("role") == "system":
+        messages = [{**messages[0], "content": messages[0]["content"] + "\n\n" + REPLY_STYLE}, *messages[1:]]
+    text, _used = groq_llm.chat(messages, temperature=temperature, model=model or self._model,
+                                session=self._session, log=_log)
+    return {"message": {"content": text}}
 
 
 def _stream_chat(self, messages, model=None, temperature=0.7):
@@ -185,11 +123,33 @@ def _stream_run(self, user_input, memory_context=None):
 
 _Agent.stream_run = _stream_run
 
-# get_time: jarvise's version ignores any timezone and returns unlabeled local time, so
-# "time in India" got answered with Pakistan time. Replace with a timezone-aware tool.
+# ---------------------------------------------------------------- extra context for the model
+# The current date/time + city, and everything the user asked her to remember (lists_memory),
+# go into every prompt, so "what's the date" or "when is my sister's birthday" need no tool.
 from datetime import datetime as _dt  # noqa: E402
 from zoneinfo import ZoneInfo as _ZI, available_timezones as _all_tz  # noqa: E402
+import lists_memory  # noqa: E402
+
+_orig_build = _pb.PromptBuilder.build
+
+
+def _build(self, user_input=None, memory_context="", vector_context=None):
+    now = _dt.now().astimezone()
+    extra = [f"Current local date and time: {now.strftime('%A %d %B %Y, %I:%M %p')} "
+             f"({os.environ.get('CITY_TZ') or 'local time'}). The user lives in {os.environ.get('CITY') or 'Lahore'}."]
+    mb = lists_memory.prompt_block()
+    if mb:
+        extra.append(mb)
+    memory_context = "\n\n".join(x for x in [memory_context or "", *extra] if x)
+    return _orig_build(self, user_input=user_input, memory_context=memory_context, vector_context=vector_context)
+
+
+_pb.PromptBuilder.build = _build
+
+# get_time: jarvise's version ignores any timezone and returns unlabeled local time, so
+# "time in India" got answered with Pakistan time. Replace with a timezone-aware tool.
 import brain.tools as _btools  # noqa: E402
+_json = json
 
 _TZ_ALIAS = {
     "india": "Asia/Kolkata", "ist": "Asia/Kolkata", "delhi": "Asia/Kolkata", "mumbai": "Asia/Kolkata",
@@ -243,36 +203,368 @@ def _get_time(args):
     return f"In {place} it's {clock} on {day} (UTC{now.strftime('%z')[:3]}:{now.strftime('%z')[3:]})."
 
 
+def _get_date(args=None):
+    now = _dt.now()
+    return f"Today is {now.strftime('%A')}, {now.day} {now.strftime('%B %Y')}."
+
+
+import pc_control  # noqa: E402
+import reminders  # noqa: E402
+import daily_info  # noqa: E402
+
+# ---------------------------------------------------------------- shared state
+CYAN, DIM, RESET = "\033[36m", "\033[2m", "\033[0m"
+SPEECH = {"until": 0.0, "pending": 0, "end": 0.0, "gen": 0}   # playback state / replies being synthesized
+SPEECH_LOG = deque(maxlen=60)                                  # (start time, audio) for the window's orb
+# Conversation mode: after Jarvis answers a *spoken* question it listens again for a
+# follow-up (no wake word needed). "thanks" / "that's all" ends the conversation.
+FOLLOW = {"enabled": settings.get_bool("conversation_mode"), "voice_turn": 0.0, "pending": False}
+_END_RX = _re.compile(r"^(?:ok(?:ay)?,?\s*)?(?:thanks?(?: you)?|thank you(?: jarvis| fatima)?|that'?s all|that is all|"
+                      r"bye|goodbye|stop|nothing|no thanks|never ?mind|shukriya|شکریہ|بس|خدا حافظ|اللہ حافظ)"
+                      r"[\s.!,]*(?:jarvis|fatima)?[\s.!]*$", _re.I)
+WAKE_STATE = {"enabled": True, "running": False}   # GUI can toggle the wake word
+LEVEL = {"rms": 0.0}      # live mic level (from the wake-word stream), for the GUI meter
+UI_LISTENERS = []         # fn(kind, text): "jarvis" (proactive speech), "sys", "dictation", "typed"
+_PIPE = [None]            # the VoicePipeline, once voice is ready
+_ARM = {"state": None}    # wake-stream state (to arm auto-stop after the hotkey)
+DING = "/usr/share/sounds/freedesktop/stereo/bell.oga"
+
+
+def speaking():
+    return SPEECH["pending"] > 0 or time.time() < SPEECH["until"]
+
+
+def speech_level():
+    """Loudness of what she is saying right now (0..1) - drives the orb animation."""
+    now = time.time()
+    for start, audio in reversed(SPEECH_LOG):
+        if start <= now < start + len(audio) / 24000.0:
+            i = int((now - start) * 24000)
+            seg = audio[i:i + 1200]
+            if len(seg):
+                return float((seg.astype("float32") ** 2).mean() ** 0.5)
+    return 0.0
+
+
+def notify_ui(kind, text):
+    if kind in ("sys", "jarvis"):
+        print(f"\n{CYAN}{ASSISTANT_NAME}: {text}{RESET}" if kind == "jarvis" else f"\n{DIM}{text}{RESET}",
+              flush=True)
+    for fn in list(UI_LISTENERS):
+        try:
+            fn(kind, text)
+        except Exception:
+            pass
+
+
+def say(text, show=True):
+    """Speak something on her own (briefing, dictation on/off) and show it in the window."""
+    if show:
+        notify_ui("jarvis", text)
+    pipe = _PIPE[0]
+    if pipe is not None:
+        pipe.speak_streaming(text)
+
+
+def _ding():
+    threading.Thread(target=reminders.play_sound, args=(DING,), daemon=True).start()
+
+
+# ---------------------------------------------------------------- dictation
+DICTATION_TIMEOUT = float(os.environ.get("DICTATION_TIMEOUT", "60"))
+_DICT_STOP_RX = _re.compile(
+    r"^(?:ok(?:ay)?\s*)?(?:(?:stop|end|finish|cancel|exit|close|turn off|quit)(?: the)?(?: typing| dictation| dictating|"
+    r" writing| voice typing)?(?: mode)?|that'?s all|done typing|i'?m done|band karo|بند کرو|بس کرو|بس)$", _re.I)
+
+
+def _voice_punct(t):
+    t = t.strip()
+    for rx, r in ((r"\s*\b(?:new|next) paragraph\b[\s.,]*", "\n\n"), (r"\s*\b(?:new|next) line\b[\s.,]*", "\n"),
+                  (r"\s*\bcomma\b", ","), (r"\s*\bfull stop\b", "."), (r"\s*\bquestion mark\b", "?"),
+                  (r"\s*\bexclamation (?:mark|point)\b", "!")):
+        t = _re.sub(rx, r, t, flags=_re.I)
+    t = _re.sub(r"([,.?!])[ \t]*[,.]+", r"\1", t)          # Whisper's own punctuation + spoken one
+    t = _re.sub(r"[ \t]+\n", "\n", t)
+    return pc_control.plain(t)
+
+
+class _TypeServer:
+    """One long-lived type_helper.py --serve process (one portal session) for fast typing."""
+
+    def __init__(self):
+        self.p = None
+        self.lock = threading.Lock()
+
+    def _readline(self, timeout=15):
+        import select
+        r, _, _ = select.select([self.p.stdout], [], [], timeout)
+        return self.p.stdout.readline() if r else ""
+
+    def _ensure(self):
+        if self.p is not None and self.p.poll() is None:
+            return True
+        try:
+            self.p = subprocess.Popen(["/usr/bin/python3", pc_control.HELPER, "--serve"], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+            if '"ok": true' in self._readline(30):
+                return True
+        except Exception:
+            pass
+        self.p = None
+        return False
+
+    def ensure(self):
+        with self.lock:
+            return self._ensure()
+
+    def send(self, obj):
+        with self.lock:
+            for _ in range(2):
+                if not self._ensure():
+                    return False
+                try:
+                    self.p.stdin.write(json.dumps(obj) + "\n")
+                    self.p.stdin.flush()
+                    line = self._readline()
+                except Exception:
+                    line = ""
+                if '"ok": true' in line:
+                    return True
+                if line:                          # helper answered "not ok": don't retry
+                    return False
+                try:
+                    self.p.kill()
+                except Exception:
+                    pass
+                self.p = None                     # helper died / hung: restart once
+            return False
+
+    def close(self):
+        with self.lock:
+            if self.p is not None and self.p.poll() is None:
+                try:
+                    self.p.stdin.write('{"op": "close"}\n')
+                    self.p.stdin.flush()
+                    self.p.wait(timeout=2)
+                except Exception:
+                    self.p.kill()
+            self.p = None
+
+
+class _Dictation:
+    """'Start typing': every phrase you say is transcribed (Groq Whisper) and typed into the
+    focused window, until 'stop typing' (or a minute of silence)."""
+
+    def __init__(self):
+        import queue
+        self.on = False
+        self.q = queue.Queue()
+        self.last = ""
+        self.space = False
+        self.last_activity = 0.0
+        self.typer = None
+        threading.Thread(target=self._work, daemon=True, name="dictation").start()
+
+    def start(self):
+        if self.on:
+            return "Dictation is already on. Say 'stop typing' to finish."
+        if TEXT_ONLY or not WAKE_STATE["running"]:
+            return "Dictation needs the microphone, so start Uziym with voice."
+        if not pc_control._can_type():
+            return ("I can't type yet: the keyboard permission isn't set up. Say 'type hello' once and click "
+                    "Allow in the pop-up.")
+        if not groq_llm.net_ok():
+            return "Dictation needs internet for accurate speech recognition."
+        self.on, self.last, self.space, self.space_before = True, "", False, False
+        self.last_activity = time.time() + 6
+        FOLLOW["pending"] = False
+        self.typer = _TypeServer()
+        threading.Thread(target=self.typer.ensure, daemon=True).start()   # open the portal session early
+        notify_ui("dictation", "on")
+        return "Dictation on. Click where you want the text, then speak. Say 'stop typing' when you're done."
+
+    def stop(self, reason=""):
+        if not self.on:
+            return "Dictation is not on."
+        self.on = False
+        while not self.q.empty():
+            try:
+                self.q.get_nowait()
+            except Exception:
+                break
+        if self.typer is not None:
+            threading.Thread(target=self.typer.close, daemon=True).start()
+            self.typer = None
+        FOLLOW["pending"] = False
+        notify_ui("dictation", "off")
+        return f"Dictation stopped, {reason}." if reason else "Dictation off."
+
+    def toggle(self):
+        return self.stop() if self.on else self.start()
+
+    def offer(self, pcm):
+        self.last_activity = time.time()
+        self.q.put(pcm)
+
+    def check_idle(self, now):
+        if self.on and not speaking() and self.q.empty() and now - self.last_activity > DICTATION_TIMEOUT:
+            say(self.stop("no speech for a minute"))
+
+    def _work(self):
+        import numpy as np
+        while True:
+            pcm = self.q.get()
+            if not self.on or _PIPE[0] is None:
+                continue
+            try:
+                text, _conf = _PIPE[0]._stt.transcribe(pcm.astype(np.float32) / 32768.0, sample_rate=16000)
+            except Exception as e:
+                _log.warning(f"dictation STT failed: {e}")
+                continue
+            if self.on and text and text.strip():
+                try:
+                    self._handle(text.strip())
+                except Exception as e:
+                    _log.warning(f"dictation typing failed: {e}")
+
+    def _keys(self, keys):
+        return self.typer is not None and self.typer.send({"op": "keys", "keys": keys})
+
+    def _type(self, text):
+        if self.typer is None:
+            return False
+        if pc_control.is_latin(text):
+            return self.typer.send({"op": "type", "text": text})
+        pc_control.copy_text({"text": text})            # Urdu: clipboard + Ctrl+V
+        time.sleep(0.5)
+        return self._keys(["ctrl+v"])
+
+    def _handle(self, text):
+        low = _re.sub(r"[^\w\s'؀-ۿ]", "", NAME_PREFIX_RX.sub("", text).lower()).strip()
+        if _DICT_STOP_RX.match(low):
+            say(self.stop())
+            return
+        if _re.fullmatch(r"(?:new|next) line", low):
+            self._keys(["Return"])
+            self.space = False
+            notify_ui("typed", "(new line)")
+            return
+        if _re.fullmatch(r"(?:new|next) paragraph", low):
+            self._keys(["Return", "Return"])
+            self.space = False
+            notify_ui("typed", "(new paragraph)")
+            return
+        if _re.fullmatch(r"(?:delete|erase|remove|undo|scratch) (?:that|this|it|the last (?:part|sentence|line|bit))|"
+                         r"scratch that|undo", low):
+            if self.last:
+                self._keys([f"BackSpace*{len(self.last)}"])
+                notify_ui("typed", "(deleted the last part)")
+                self.last, self.space = "", self.space_before
+            return
+        t = _voice_punct(text)
+        if not t:
+            return
+        out = (" " if self.space and not t.startswith(("\n", ".", ",", "?", "!")) else "") + t
+        if self._type(out):
+            self.space_before = self.space
+            self.last, self.space = out, not out.endswith("\n")
+            notify_ui("typed", t)
+
+
+DICT = _Dictation()
+
+
+# ---------------------------------------------------------------- engine tools (dictation, voice)
+def _dictation_tool(a):
+    a = pc_control._args(a)
+    act = str(a.get("action") or "start").lower()
+    return DICT.stop() if act in ("stop", "off", "end") else DICT.start()
+
+
+def _voice_tool(a):
+    v = str(pc_control._args(a).get("voice") or "").lower()
+    if v in ("groq", "new", "online", "natural", "orpheus", "hannah", "autumn", "diana"):
+        settings.set("english_voice", "groq")
+        return ("Okay, I'm using the new Groq voice for English now. If it isn't enabled in your Groq account "
+                "yet, I'll keep using my usual voice and tell you.")
+    if v in ("kokoro", "old", "offline", "normal", "default", "emma", "usual"):
+        settings.set("english_voice", "kokoro")
+        return "Okay, back to my usual voice."
+    return "Say 'use the new voice' or 'use the old voice'."
+
+
+ENGINE_TOOLS = {
+    "dictation": (_dictation_tool, 'Dictation: type what the user says. Args: {"action": "start|stop"}'),
+    "set_english_voice": (_voice_tool, 'English voice. Args: {"voice": "groq|kokoro"}'),
+}
+
+
+def _engine_direct(raw):
+    t = _re.sub(r"[?!.]+$", "", raw.strip().lower()).strip()
+    t = _re.sub(r"^(?:please|can you|could you)\s+", "", t)
+    if _re.fullmatch(r"(?:start|begin|turn on|enable|switch on|open) (?:the )?(?:typing|dictation|dictating|"
+                     r"voice typing)(?: mode)?|dictation(?: mode)?(?: on)?|type what i say|take (?:a )?dictation|"
+                     r"voice typing(?: on)?|(?:let'?s|i want to) dictate|dictate", t):
+        return "dictation", {"action": "start"}
+    if _re.fullmatch(r"(?:stop|end|finish|turn off|cancel|disable|close) (?:the )?(?:typing|dictation|dictating|"
+                     r"voice typing)(?: mode)?|dictation off", t):
+        return "dictation", {"action": "stop"}
+    if _re.fullmatch(r"(?:use|switch to|change to|try|turn on) (?:the |your )?(?:new|groq|online|natural|human|"
+                     r"better|realistic) (?:english )?voice", t):
+        return "set_english_voice", {"voice": "groq"}
+    if _re.fullmatch(r"(?:use|switch to|change to|go back to|turn on) (?:the |your )?(?:old|offline|normal|default|"
+                     r"usual|emma|kokoro|previous) (?:english )?voice", t):
+        return "set_english_voice", {"voice": "kokoro"}
+    if _re.fullmatch(r"(?:what(?:'s| is) the time|what time is it|tell me the time|(?:the )?time|current time)"
+                     r"(?: now| right now| please)?", t):
+        return "get_time", {}
+    if _re.fullmatch(r"(?:what(?:'s| is) (?:the |today'?s )?date(?: today)?|what day is (?:it|today)|"
+                     r"today'?s date|what(?:'s| is) today|which day is today)", t):
+        return "get_date", {}
+    return None
+
+
+# ---------------------------------------------------------------- tool registry
 _orig_registry = _btools.create_tools_registry
+# Every tool's description is sent with every question, and Groq's free tier allows ~8,000
+# tokens a minute, so tools that can't work here (no Google/Outlook login), can run code, or
+# burn many calls (multi-agent, planner, research) are removed.
+_DROP_TOOLS = ("multi_agent", "planner", "execute_code", "research", "outlook", "google_calendar",
+               "google_email", "calendar_email", "pwd")
 
 
 def _registry(*a, **kw):
     reg = _orig_registry(*a, **kw)
-    reg.register("get_time", _get_time,
-                 'Get the current time. Args: {"timezone": "<IANA name or country/city>"} '
-                 '- e.g. {"timezone": "Asia/Kolkata"}. Omit args for the user\'s local time.')
-    for _name, (_fn, _desc) in {**pc_control.TOOLS, **reminders.TOOLS}.items():
-        reg.register(_name, _fn, _desc)
+    for _name in _DROP_TOOLS:                      # need setup we don't have / risky / token-hungry
+        reg.unregister(_name)
+    reg.register("get_time", _get_time, 'Current time. Args: {"timezone": "Asia/Kolkata"} (omit for local time)')
+    reg.register("get_date", _get_date, "Today's date. Args: {}")
+    for _name, (_fn, _desc) in {**pc_control.TOOLS, **reminders.TOOLS, **daily_info.TOOLS,
+                                **lists_memory.TOOLS, **ENGINE_TOOLS}.items():
+        reg.register(_name, _fn, _desc)           # lists_memory replaces jarvise's forgetful remember/recall
     return reg
 
 
 _btools.create_tools_registry = _registry
 jmain.create_tools_registry = _registry
 
-# PC control: simple phrases ("open firefox", "volume up", "lock screen") run the tool
-# directly (instant, no Groq call). jarvise's own "open *" routes were Windows-only.
-import pc_control  # noqa: E402
-import reminders  # noqa: E402
+# Simple phrases ("open firefox", "weather", "start typing") run their tool directly:
+# instant, no Groq call (works offline too). jarvise's own "open *" routes were Windows-only.
 from brain import router as _router  # noqa: E402
 
 _orig_route = _router.CommandRouter.route
 
 
-def _route(self, user_input):
+def match_direct(user_input):
     raw = NAME_PREFIX_RX.sub("", user_input.strip())
-    hit = reminders.match_direct(raw) or pc_control.match_direct(user_input)
+    return (_engine_direct(raw) or reminders.match_direct(raw) or lists_memory.match_direct(raw)
+            or daily_info.match_direct(raw) or pc_control.match_direct(user_input))
+
+
+def _route(self, user_input):
+    hit = match_direct(user_input)
     if hit:
-        _log.info(f"PC control (direct): {hit[0]} {hit[1]}")
+        _log.info(f"Direct: {hit[0]} {hit[1]}")
         return _router.RouterResult(route_type=_router.RouteType.DIRECT_TOOL, tool_name=hit[0],
                                     tool_args=hit[1], confidence=1.0, execution_time_ms=0.0)
     res = _orig_route(self, user_input)
@@ -284,10 +576,8 @@ def _route(self, user_input):
 
 _router.CommandRouter.route = _route
 
+
 # ---------------------------------------------------------------- push-to-talk
-CYAN, DIM, RESET = "\033[36m", "\033[2m", "\033[0m"
-
-
 class _PTT:
     """Shared controller; the patched KeyboardHandler registers its callbacks here."""
     def __init__(self):
@@ -331,7 +621,6 @@ class _PTT:
         self._emit("processing")
         self.handler._on_release_callback and self.handler._on_release_callback()
 
-
     def cancel(self):
         """Stop recording WITHOUT transcribing (nobody spoke during a follow-up window)."""
         with self.lock:
@@ -349,20 +638,30 @@ class _PTT:
 
 
 PTT = _PTT()
-SPEECH = {"until": 0.0, "pending": 0}   # playback end time / replies still being synthesized
-# Conversation mode: after Jarvis answers a *spoken* question it listens again for a
-# follow-up (no wake word needed). "thanks" / "that's all" ends the conversation.
-FOLLOW = {"enabled": os.environ.get("CONVERSATION_MODE", "1") == "1",
-          "voice_turn": 0.0, "pending": False}
-_END_RX = _re.compile(r"^(?:ok(?:ay)?,?\s*)?(?:thanks?(?: you)?|thank you(?: jarvis| fatima)?|that'?s all|that is all|"
-                      r"bye|goodbye|stop|nothing|no thanks|never ?mind|shukriya|شکریہ|بس|خدا حافظ|اللہ حافظ)"
-                      r"[\s.!,]*(?:jarvis|fatima)?[\s.!]*$", _re.I)
 
 
-def speaking():
-    return SPEECH["pending"] > 0 or time.time() < SPEECH["until"]
-WAKE_STATE = {"enabled": True, "running": False}   # GUI can toggle the wake word
-LEVEL = {"rms": 0.0}      # live mic level (from the wake-word stream), for the GUI meter
+# ---------------------------------------------------------------- morning briefing at startup
+def _maybe_briefing():
+    try:
+        if not settings.get_bool("briefing_on_start"):
+            return
+        now = _dt.now()
+        if not (4 <= now.hour < 12):
+            return
+        f = HOME / "data" / "briefing.json"
+        try:
+            last = json.loads(f.read_text()).get("date")
+        except Exception:
+            last = None
+        if last == str(now.date()):
+            return
+        f.parent.mkdir(exist_ok=True)
+        f.write_text(json.dumps({"date": str(now.date())}))
+        time.sleep(1.0)
+        say(daily_info.briefing())
+    except Exception as e:
+        _log.warning(f"Morning briefing failed: {e}")
+
 
 if not TEXT_ONLY:
     sys.modules.setdefault("keyboard", type(sys)("keyboard"))   # never import the root-only lib
@@ -375,8 +674,11 @@ if not TEXT_ONLY:
         print(f"{CYAN}Voice ready: press ENTER on an empty line to talk, ENTER again to stop."
               f"{' Or say ' + names + '.' if WAKE else ''}{RESET}")
         pipe = getattr(self._on_press_callback, "__self__", None)
-        if GREETING and pipe is not None and os.environ.get("GREET_ON_START", "1") == "1":
-            pipe.speak_streaming(GREETING)
+        if pipe is not None:
+            _PIPE[0] = pipe
+            if GREETING and os.environ.get("GREET_ON_START", "1") == "1":
+                pipe.speak_streaming(GREETING)
+            threading.Thread(target=_maybe_briefing, daemon=True).start()
 
     def _kh_stop(self):
         PTT.handler = None
@@ -422,8 +724,20 @@ if not TEXT_ONLY:
         reminders.SPEAKER[0] = self.speak_streaming          # reminders are spoken aloud
 
     vp.VoicePipeline.__init__ = _vp_init
-    _orig_speak = vp.VoicePipeline.speak_streaming
     ESPEAK = shutil.which("espeak-ng") or shutil.which("espeak")
+
+    import io as _io
+    import soundfile as _sf
+    import requests as _requests
+
+    def _to_24k(a, sr):
+        import numpy as np
+        if a.ndim > 1:
+            a = a.mean(axis=1)
+        if sr != 24000:
+            import librosa
+            a = librosa.resample(a, orig_sr=sr, target_sr=24000)
+        return a.astype(np.float32)
 
     # Urdu voice (Microsoft neural via edge-tts, online). ur-IN-GulNeural is far more
     # reliable than ur-PK-Uzma/Asad. Pitch/rate make it sound "cute".
@@ -439,14 +753,10 @@ if not TEXT_ONLY:
 
     def _espeak_audio(text, voice):
         """espeak-ng -> float32 @24 kHz (fallback for a single failed segment)."""
-        import numpy as np
         out = subprocess.run([ESPEAK, "-v", voice, "-s", "150", "--stdout", text],
                              capture_output=True, timeout=30).stdout
         a, sr = _sf.read(_io.BytesIO(out), dtype="float32")
-        if sr != 24000:
-            import librosa
-            a = librosa.resample(a, orig_sr=sr, target_sr=24000).astype(np.float32)
-        return a
+        return _to_24k(a, sr)
 
     _UR_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
     _LATIN_RX = _re.compile(r"[A-Za-z][A-Za-z0-9'&.\- ]*[A-Za-z0-9]|[A-Za-z]")
@@ -471,10 +781,10 @@ if not TEXT_ONLY:
                 out.append((lang, chunk))
         return out
 
-    def _speak_urdu(pipe, text):
+    def _speak_urdu(pipe, text, gen):
         """Urdu reply -> cute neural voice, English words in a matching English voice,
         3 retries per piece; only a piece that still fails falls back to espeak-ng."""
-        if URDU_VOICE == "espeak":
+        if URDU_VOICE == "espeak" or not groq_llm.net_ok():
             return _espeak_ur(text)
         import asyncio
         import numpy as np
@@ -513,12 +823,7 @@ if not TEXT_ONLY:
             if mp3:
                 try:
                     a, sr = _sf.read(_io.BytesIO(mp3), dtype="float32")
-                    if a.ndim > 1:
-                        a = a.mean(axis=1)
-                    if sr != 24000:
-                        import librosa
-                        a = librosa.resample(a, orig_sr=sr, target_sr=24000).astype(np.float32)
-                    audio = a
+                    audio = _to_24k(a, sr)
                 except Exception:
                     audio = None
             if audio is None and ESPEAK:
@@ -529,8 +834,117 @@ if not TEXT_ONLY:
                     audio = None
             if audio is not None:
                 parts += [audio, gap]
-        if parts:
+        if parts and SPEECH["gen"] == gen:
             pipe._audio_output.play(np.concatenate(parts), wait=False)   # Enter can interrupt
+
+    # ------------------------------------------------ English: sentence by sentence
+    _SENT_SPLIT = _re.compile(r"(?<=[.!?])(?<!\d\.)\s+|\n+")
+
+    def _sentences(text, max_len=250, merge_below=120):
+        pieces = []
+        for p in _SENT_SPLIT.split(text.strip()):
+            p = (p or "").strip()
+            while len(p) > max_len:                 # long sentence: cut at a comma or space
+                cut = p.rfind(", ", 0, max_len)
+                cut = cut + 1 if cut > 40 else p.rfind(" ", 0, max_len)
+                cut = cut if cut > 0 else max_len
+                pieces.append(p[:cut].strip())
+                p = p[cut:].strip()
+            if p:
+                pieces.append(p)
+        out = []
+        for p in pieces:                            # merge short pieces (fewer synth calls)
+            if out and len(out[-1]) + len(p) + 1 <= merge_below:
+                out[-1] += " " + p
+            else:
+                out.append(p)
+        return out
+
+    # Groq's Orpheus English voice (ENGLISH_VOICE=groq). Needs the model's terms accepted once
+    # in the Groq console; free tier ~10 requests/min and 100/day -> Kokoro is the fallback.
+    GROQ_TTS_MODEL = os.environ.get("GROQ_TTS_MODEL", "canopylabs/orpheus-v1-english")
+    GROQ_TTS_VOICE = os.environ.get("GROQ_TTS_VOICE", "hannah")
+    _GTTS = {"off_until": 0.0, "told": ""}
+
+    def _groq_tts(chunk):
+        r = _requests.post("https://api.groq.com/openai/v1/audio/speech",
+                           headers={"Authorization": f"Bearer {GROQ_KEY}"},
+                           json={"model": GROQ_TTS_MODEL, "voice": GROQ_TTS_VOICE, "input": chunk,
+                                 "response_format": "wav"}, timeout=25)
+        if r.status_code != 200:
+            try:
+                err = r.json().get("error", {})
+            except Exception:
+                err = {}
+            raise RuntimeError(f"{r.status_code}|{err.get('code', '')}|{str(err.get('message', ''))[:200]}")
+        a, sr = _sf.read(_io.BytesIO(r.content), dtype="float32")
+        return _to_24k(a, sr)
+
+    def _speak_groq(pipe, text, gen):
+        """True if spoken with the Groq voice; False -> caller uses Kokoro."""
+        if time.time() < _GTTS["off_until"]:
+            return False
+        from concurrent.futures import ThreadPoolExecutor
+        chunks = _sentences(text, max_len=190, merge_below=190)
+        with ThreadPoolExecutor(3) as ex:
+            futs = [ex.submit(_groq_tts, c) for c in chunks]
+            for i, f in enumerate(futs):
+                try:
+                    audio = f.result()
+                except Exception as e:
+                    code = str(e)
+                    if "model_terms_required" in code:
+                        _GTTS["off_until"] = time.time() + 3600
+                        msg = ("The new Groq voice isn't enabled in your Groq account yet. Accept its terms once at "
+                               "console.groq.com/playground?model=canopylabs/orpheus-v1-english - until then I use "
+                               "my usual voice.")
+                    elif code.startswith("429"):
+                        _GTTS["off_until"] = time.time() + 120
+                        msg = "The Groq voice limit is used up for now, so I'm using my usual voice for a while."
+                    else:
+                        _GTTS["off_until"] = time.time() + 60
+                        msg = ""
+                    _log.warning(f"Groq TTS failed: {code}")
+                    if msg and _GTTS["told"] != msg:
+                        _GTTS["told"] = msg
+                        notify_ui("sys", msg)
+                    if i == 0:
+                        return False
+                    for c in chunks[i:]:                   # finish the reply with Kokoro
+                        if SPEECH["gen"] != gen or pipe._tts is None:
+                            return True
+                        a = pipe._tts.speak(c)
+                        if len(a) and SPEECH["gen"] == gen:
+                            pipe._audio_output.play(a, wait=False)
+                    return True
+                if SPEECH["gen"] != gen:
+                    return True
+                pipe._audio_output.play(audio, wait=False)
+        return True
+
+    def _speak_english(pipe, text, gen):
+        if settings.get("english_voice") == "groq" and len(text) <= 600 and groq_llm.net_ok():
+            if _speak_groq(pipe, text, gen):
+                return
+        if pipe._tts is None:
+            if ESPEAK:
+                subprocess.run([ESPEAK, "-v", "en-gb", "-s", "165", text],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        for chunk in _sentences(text):
+            if SPEECH["gen"] != gen:
+                return
+            try:
+                audio = pipe._tts.speak(chunk)
+            except Exception as e:
+                _log.error(f"TTS chunk error: {e}")
+                continue
+            if SPEECH["gen"] != gen:
+                return
+            if audio is not None and len(audio):
+                pipe._audio_output.play(audio, wait=False)   # queued: plays while the next is made
+
+    _SPEAK_LOCK = threading.Lock()
 
     def _speak(self, text):
         """Speak one reply in a tracked job so we know when Jarvis has finished talking."""
@@ -540,20 +954,22 @@ if not TEXT_ONLY:
         follow = FOLLOW["enabled"] and time.time() - FOLLOW["voice_turn"] < 60
         FOLLOW["voice_turn"] = 0.0
         SPEECH["pending"] += 1
+        gen = SPEECH["gen"]
 
         def job():
             try:
-                if _re.search(r"[؀-ۿ]", text):                 # Urdu/Arabic script
-                    _speak_urdu(self, text)
-                elif self._tts is None:
-                    if ESPEAK:
-                        subprocess.run([ESPEAK, "-v", "en-gb", "-s", "165", text],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                else:
-                    self._speak_chunk(text)                    # Kokoro synth + play
+                with _SPEAK_LOCK:
+                    if SPEECH["gen"] != gen:
+                        return
+                    if _re.search(r"[؀-ۿ]", text):                 # Urdu/Arabic script
+                        _speak_urdu(self, text, gen)
+                    else:
+                        _speak_english(self, text, gen)
+            except Exception as e:
+                _log.error(f"Speaking failed: {e}")
             finally:
                 SPEECH["pending"] -= 1
-                if follow:
+                if follow and not DICT.on:
                     FOLLOW["pending"] = True
 
         threading.Thread(target=job, daemon=True).start()
@@ -569,7 +985,6 @@ if not TEXT_ONLY:
         return _orig_on_tr(self, wrapped)
 
     vp.VoicePipeline.on_transcription = _on_transcription
-
     vp.VoicePipeline.speak_streaming = _speak
 
     # jarvise AudioOutput.stop() holds self._lock while stream.stop() waits for the
@@ -590,6 +1005,8 @@ if not TEXT_ONLY:
                 stream.close()
             except Exception:
                 pass
+        SPEECH["gen"] += 1                       # replies still being synthesized are dropped
+        SPEECH["end"] = time.time()
         SPEECH["until"] = time.time() + 0.3
 
     _ao.AudioOutput.stop = _ao_stop
@@ -599,7 +1016,11 @@ if not TEXT_ONLY:
 
     def _ao_play(self, audio, wait=True):
         try:
-            SPEECH["until"] = max(SPEECH["until"], time.time() + len(audio) / 24000 + 0.8)
+            now = time.time()
+            start = max(now, SPEECH["end"])              # queued audio plays after the current one
+            SPEECH["end"] = start + len(audio) / 24000.0
+            SPEECH["until"] = max(SPEECH["until"], SPEECH["end"] + 0.8)
+            SPEECH_LOG.append((start, audio))
         except Exception:
             pass
         return _orig_play(self, audio, wait=wait)
@@ -610,8 +1031,7 @@ if not TEXT_ONLY:
     # jarvise auto-picks local whisper "tiny" on CPU-only laptops: poor with accents,
     # and it hallucinates YouTube phrases on noise. Groq's whisper-large-v3-turbo is
     # far more accurate and supports Urdu. STT_ENGINE=local switches back to on-device.
-    import io as _io
-    import soundfile as _sf
+    # Offline: local whisper is used automatically.
     import voice.stt as _stt
 
     STT_ENGINE = os.environ.get("STT_ENGINE", "groq").lower()
@@ -639,7 +1059,7 @@ if not TEXT_ONLY:
         return r.json()
 
     def _transcribe(self, audio_data, sample_rate=16000):
-        if STT_ENGINE != "groq":
+        if STT_ENGINE != "groq" or not groq_llm.net_ok():
             return _orig_transcribe(self, audio_data, sample_rate)
         try:
             lang = None if STT_LANG == "auto" else STT_LANG
@@ -667,6 +1087,8 @@ if not TEXT_ONLY:
             _log.info(f"Groq STT ({d.get('language')}): {text!r}")
             return text, 0.9
         except Exception as e:
+            if isinstance(e, _requests.exceptions.ConnectionError):
+                groq_llm.mark_offline()
             _log.warning(f"Groq STT failed ({e}); using local whisper")
             return _orig_transcribe(self, audio_data, sample_rate)
 
@@ -674,6 +1096,7 @@ if not TEXT_ONLY:
 
 
 _real_input = builtins.input
+
 
 def _input(prompt=""):
     while True:
@@ -689,9 +1112,11 @@ def _input(prompt=""):
             continue
         return s
 
+
 builtins.input = _input
 
-# ---------------------------------------------------------------- wake word
+
+# ---------------------------------------------------------------- wake word / mic stream
 def _wake_loop():
     try:
         import numpy as np
@@ -714,6 +1139,7 @@ def _wake_loop():
     CH = 1280  # 80 ms @ 16 kHz
     state = {"armed_at": 0.0, "last_voice": 0.0, "cooldown": 0.0, "noise": 0.02, "heard": False,
              "wait": 5.0, "ignore_until": 0.0}
+    _ARM["state"] = state
     debug = os.environ.get("WAKE_DEBUG", "0") == "1"
     spotter = None
     if WAKE_NAMES:
@@ -726,8 +1152,22 @@ def _wake_loop():
     try:
         _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug, spotter)
     except Exception as e:
+        WAKE_STATE["running"] = False
         print(f"\n⚠️  Wake word stopped: {type(e).__name__}: {e}  (Enter push-to-talk still works)",
               flush=True)
+
+
+def arm_listening(source):
+    """Start listening like after the wake word: ding, then stop when you stop talking."""
+    _ding()
+    if PTT.press(source):
+        st = _ARM.get("state")
+        if st is not None:
+            now = time.time()
+            st.update(armed_at=now + 0.35, last_voice=now + 0.35, heard=False, ignore_until=now + 0.35,
+                      wait=float(os.environ.get("WAKE_WAIT_SECONDS", "5")))
+        return True
+    return False
 
 
 class _NameSpotter:
@@ -751,13 +1191,33 @@ class _NameSpotter:
         except Exception:
             pass                                   # busy: skip this phrase
 
-    def _name_at_start(self, text):
+    @staticmethod
+    def _skeleton(word):
+        """Consonant pattern with similar sounds merged: fatima / fotima / fodama / fatma -> 'FTM'.
+        The small offline recognizer often gets the vowels (and t/d) of a name wrong."""
+        w = word.lower().replace("ph", "f").replace("th", "t")
+        w = _re.sub(r"h$", "", w)
+        cls = {"t": "T", "d": "T", "p": "P", "b": "P", "k": "K", "g": "K", "c": "K", "q": "K", "f": "F",
+               "v": "F", "s": "S", "z": "S", "m": "M", "n": "N", "l": "L", "r": "R", "j": "J", "x": "KS"}
+        out = "".join(cls.get(ch, "") for ch in w)
+        return _re.sub(r"(.)\1+", r"\1", out)            # "mm" -> "M"
+
+    def _is_name(self, w):
         import difflib
+        for n in self.names:
+            if difflib.SequenceMatcher(None, w, n).ratio() >= 0.75:
+                return True
+            sk = self._skeleton(n)
+            if len(sk) >= 2 and self._skeleton(w) == sk and abs(len(w) - len(n)) <= 2:
+                return True
+        return False
+
+    def _name_at_start(self, text):
         words = _re.findall(r"[A-Za-z']+", text.lower())
         for i, w in enumerate(words[:3]):
             if w in self.FILLERS:
                 continue
-            if any(difflib.SequenceMatcher(None, w, n).ratio() >= 0.75 for n in self.names):
+            if self._is_name(w):
                 return i, words
             return None, words                     # first real word isn't the name
         return None, words
@@ -766,7 +1226,7 @@ class _NameSpotter:
         import numpy as np
         while True:
             pcm = self.q.get()
-            if PTT.recording or speaking() or not WAKE_STATE["enabled"]:
+            if PTT.recording or speaking() or not WAKE_STATE["enabled"] or DICT.on:
                 continue
             audio = pcm.astype(np.float32) / 32768.0
             try:
@@ -778,31 +1238,19 @@ class _NameSpotter:
             idx, words = self._name_at_start(text)
             if self.debug:
                 print(f"{DIM}[name] heard {text!r} -> {'WAKE' if idx is not None else 'no'}{RESET}", flush=True)
-            if idx is None or PTT.recording or speaking():
+            if idx is None or PTT.recording or speaking() or DICT.on:
                 continue
             rest = words[idx + 1:]
             if len(rest) >= 2:
                 self._one_breath(audio)
             else:
-                self._wake()
-
-    def _wake(self):
-        snd = "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga"
-        player = shutil.which("paplay")
-        if player and os.path.exists(snd):
-            subprocess.Popen([player, snd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        now = time.time()
-        if PTT.press(f"hey {self.names[0]}"):
-            # ignore the ding itself; then wait for the user to start talking
-            self.state.update(armed_at=now + 0.4, last_voice=now + 0.4, heard=False,
-                              ignore_until=now + 0.4,
-                              wait=float(os.environ.get("WAKE_WAIT_SECONDS", "5")))
+                arm_listening(f"hey {self.names[0]}")
 
     def _one_breath(self, audio):
         """Name + command in one phrase: transcribe it properly (Groq/accurate) and answer."""
         pipe = getattr(PTT.handler._on_press_callback, "__self__", None) if PTT.handler else None
         if pipe is None or not getattr(pipe, "_on_transcription", None):
-            return self._wake()
+            return arm_listening(f"hey {self.names[0]}")
         print(f"\n{CYAN}🎙  Heard “hey {self.names[0]}” + command{RESET}", flush=True)
         PTT._emit("processing")
         text, conf = pipe._stt.transcribe(audio, sample_rate=16000)     # Groq STT (patched)
@@ -814,14 +1262,16 @@ class _NameSpotter:
 
 
 def _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug, spotter=None):
-    from collections import deque
+    from collections import deque as _deque
+    dict_pause = max(6, int(float(os.environ.get("DICTATION_PAUSE_SECONDS", "0.9")) / 0.08))
     with sd.InputStream(samplerate=16000, channels=1, dtype="int16", blocksize=CH) as st:
         WAKE_STATE["running"] = True
         words = ([f"“hey {spotter.names[0]}”"] if spotter else []) + \
             (["“hey jarvis”"] if not spotter or os.environ.get("WAKE_HEY_JARVIS", "0") == "1" else [])
         print(f"{DIM}👂 Wake word listening ({' + '.join(words)}){RESET}", flush=True)
         last_dbg = 0.0
-        pre, seg, seg_quiet = deque(maxlen=4), None, 0     # phrase segmenter for the name spotter
+        pre, seg, seg_quiet = _deque(maxlen=4), None, 0     # phrase segmenter for the name spotter
+        dseg, dquiet, dvoiced = None, 0, 0                  # phrase segmenter for dictation
         while True:
             pcm, _ = st.read(CH)
             pcm = pcm[:, 0]
@@ -830,8 +1280,36 @@ def _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug,
             LEVEL["rms"] = rms
             # "talking" = VAD says speech AND clearly louder than the room noise
             b = pcm.tobytes()
+            voiced = any(vad.is_speech(b[i:i + 640], 16000) for i in range(0, len(b) - 639, 640))
             loud = rms > max(0.01, 2.5 * state["noise"])
-            speechy = loud and any(vad.is_speech(b[i:i + 640], 16000) for i in range(0, len(b) - 639, 640))
+            speechy = loud and voiced
+            # room-noise level: only from quiet, non-speech moments - NOT from her own voice
+            # (that made the threshold so high right after she spoke that "Hey Fatima" was missed)
+            if not voiced and not speaking() and not PTT.recording:
+                state["noise"] = min(0.05, 0.96 * state["noise"] + 0.04 * rms)
+            # ---- dictation: every phrase is typed (no wake word needed)
+            if DICT.on and not PTT.recording:
+                seg = None
+                if speaking():                       # never type her own voice
+                    dseg = None
+                    continue
+                if dseg is None:
+                    if speechy:
+                        dseg, dquiet, dvoiced = list(pre) + [pcm.copy()], 0, 1
+                    else:
+                        pre.append(pcm.copy())
+                        DICT.check_idle(now)
+                else:
+                    dseg.append(pcm.copy())
+                    dquiet = 0 if speechy else dquiet + 1
+                    dvoiced += 1 if speechy else 0
+                    if dquiet >= dict_pause or len(dseg) >= 190:       # ~0.9 s pause or 15 s max
+                        if dvoiced >= 4:
+                            DICT.offer(np.concatenate(dseg))
+                        dseg = None
+                        pre.clear()
+                continue
+            dseg = None
             if PTT.recording and state["armed_at"]:
                 seg = None
                 if now < state.get("ignore_until", 0):
@@ -854,8 +1332,6 @@ def _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug,
                     state["cooldown"] = now + 2.0
                     model.reset()
                 continue
-            if not PTT.recording:   # track background noise level while idle
-                state["noise"] = 0.98 * state["noise"] + 0.02 * rms
             # conversation mode: Jarvis just finished answering a spoken question
             if FOLLOW["pending"] and not PTT.recording and not speaking():
                 FOLLOW["pending"] = False
@@ -887,7 +1363,6 @@ def _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug,
             scores = model.predict(pcm)
             top = max(scores.values())
             if debug and top >= 0.1 and now - last_dbg > 0.3:
-                rms = float(np.sqrt(np.mean((pcm / 32768.0) ** 2)))
                 print(f"{DIM}[wake] score {top:.2f} (need {thresh}), mic rms {rms:.3f}{RESET}", flush=True)
                 last_dbg = now
             if now > state["cooldown"] and not speaking() and top >= thresh:
@@ -898,8 +1373,104 @@ def _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug,
                 model.reset()
 
 
-if WAKE and not TEXT_ONLY:
+# The mic stream always runs in voice mode (it also powers conversation mode, dictation and
+# the hotkey's auto-stop); WAKE_STATE["enabled"] decides whether "Hey Fatima" is listened for.
+WAKE_STATE["enabled"] = WAKE
+if not TEXT_ONLY:
     threading.Thread(target=_wake_loop, daemon=True).start()
+
+
+# ---------------------------------------------------------------- hotkey / control socket
+CONTROL_SOCK = HOME / "data" / "jarvis.sock"
+
+
+def hotkey_talk():
+    """Super+J: talk (stops by itself when you stop talking); while she speaks: stop her;
+    while dictating: stop dictation."""
+    pipe = _PIPE[0]
+    if pipe is None:
+        return "not ready"
+    if DICT.on:
+        say(DICT.stop())
+        return "dictation off"
+    if SPEECH["pending"] > 0 or time.time() < SPEECH["end"]:
+        pipe.stop_speaking()
+        return "stopped speaking"
+    if PTT.recording:
+        PTT.release()
+        return "processing"
+    return "listening" if arm_listening("hotkey") else "busy"
+
+
+def hotkey_dictate():
+    if _PIPE[0] is None:
+        return "not ready"
+    msg = DICT.toggle()
+    say(msg)
+    return "dictation " + ("on" if DICT.on else "off")
+
+
+def stop_all():
+    if DICT.on:
+        DICT.stop()
+    if _PIPE[0] is not None:
+        _PIPE[0].stop_speaking()
+    PTT.cancel()
+    return "stopped"
+
+
+CONTROL_HANDLERS = {"talk": hotkey_talk, "dictate": hotkey_dictate, "stop": stop_all,
+                    "ping": lambda: "pong"}
+
+
+def start_control_server():
+    """Local socket (data/jarvis.sock, only your user can use it) for hotkey.py."""
+    import socket as _socket
+    try:
+        CONTROL_SOCK.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return
+    srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    old = os.umask(0o077)                      # socket file readable by you only
+    try:
+        srv.bind(str(CONTROL_SOCK))
+        srv.listen(4)
+    except OSError as e:
+        os.umask(old)
+        _log.warning(f"Control socket unavailable: {e}")
+        return
+    os.umask(old)
+
+    def serve():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    conn.settimeout(2)
+                    cmd = conn.recv(64).decode("utf-8", "ignore").strip().lower()
+                    fn = CONTROL_HANDLERS.get(cmd)
+                    out = fn() if fn else "unknown command"
+                    conn.sendall(str(out).encode())
+                except Exception as e:
+                    try:
+                        conn.sendall(f"error: {e}".encode())
+                    except Exception:
+                        pass
+
+    threading.Thread(target=serve, daemon=True, name="control").start()
+
+
+def start_background():
+    """Things only the ONE running Uziym (the instance-lock holder) should do."""
+    reminders.start()
+    daily_info.start_prayer_alerts()
+    pc_control.start_battery_monitor()
+    start_control_server()
 
 
 # ---------------------------------------------------------------- single instance
@@ -928,6 +1499,7 @@ if __name__ == "__main__":
     if not acquire_instance_lock():
         sys.exit("Jarvis is already running (maybe started at login). Close it first, "
                  "or find it in the dock / Alt+Tab.")
-    reminders.start()
-    print(f"{DIM}Provider: Groq | model: {GROQ_MODEL} | key: loaded (hidden){RESET}")
+    start_background()
+    print(f"{DIM}Provider: Groq | model: {GROQ_MODEL} (backup: {groq_llm.backup_model() or 'off'}) | "
+          f"key: loaded (hidden){RESET}")
     jmain.main()
