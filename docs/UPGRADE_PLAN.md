@@ -59,7 +59,7 @@ Written 2026-12-04 before any code changes. Status markers: **[done]** fully wor
 | Phase | Content | Depends on |
 |---|---|---|
 | **1 Foundation** [done 2026-12-04] | `identity.py` (central, live-updating name / wake words / personality / style / language / voice / speed / pitch / theme); remove hard-coded names; **`permissions.py`** (levels 1–3, GUI + voice confirmation, audit log `data/actions.log`); tabbed Settings dashboard (Identity, Voice, Devices, Permissions, …); mic / speaker device selection; pytest scaffold | — |
-| **2 Agent layer** | `agent/` package: intent → tool-group selection → plan → execute → observe → retry / recover → final answer, with Groq **native tool calling** (gpt-oss) and only the relevant tool groups per request (token budget); progress shown in the window; jarvise stays the fallback | 1 |
+| **2 Agent layer** [done 2026-12-04] | `agent/` package: intent → tool-group selection → plan → execute → observe → retry / recover → final answer, with Groq **native tool calling** (gpt-oss) and only the relevant tool groups per request (token budget); progress shown in the window; jarvise stays the fallback | 1 |
 | **3 OS control** | window and workspace control (GNOME shortcuts via portal), close app (graceful, then confirm kill), Wi-Fi (nmcli), CPU / RAM / disk / processes (psutil), screen recording (GNOME built-in), restart / shutdown (level 3), clipboard history, mouse via portal pointer (new Allow) | 1 |
 | **4 Files** | file agent limited to allowed folders: create, rename, move, copy, delete (confirmation, to Trash), read PDF / DOCX / TXT / MD, summarise, zip / unzip, duplicates, organise Downloads, recent files | 1, 2 |
 | **5 Developer** | project registry (memory), open in VS Code, terminal runner (level 2, output captured, long-running servers as managed background jobs with stop / restart), git status / log / diff / branch / commit / pull / push, error → analyse → propose patch → approve → apply → run tests | 1, 2, 4 |
@@ -90,3 +90,14 @@ See the questions asked in the session: avatar technology and character, and the
   - Renaming to "Luna" updated the engine, wake matcher, AI instructions, header and dialogs live.
   - The level-3 dialog refused until "yes" was typed, and logged the decision.
 - **Decisions recorded:** avatar = Live2D (free sample model, kept local); OCR via `sudo apt install -y tesseract-ocr tesseract-ocr-urd` (run by the user); plan order kept.
+
+**Phase 2 (done, 2026-12-04)**
+- **Built:** `agent/` package with `intent.py` (local tool-group selection, multi-step detection), `planner.py` (JSON plan for multi-step requests), `executor.py` (native tool-calling loop, permission check per call, 60 s timeouts, one retry on transient errors, stop after two failures of the same tool, summary after 8 steps) and `tools.py` (schemas from the tool descriptions, groups, argument-dependent permission levels). Also `groq_llm.chat_tools()` with the backup model, jarvise's `ReActAgent.run` replaced (with automatic fallback), progress shown in the window and terminal, and instant commands now also pass the permission check.
+- **Verified with real Groq calls** (desktop actions replaced by recorders in the test):
+  - Weather plus a reminder ran as parallel tool calls.
+  - A follow-up ("And what about Islamabad?") kept the context.
+  - A memory question was answered from memory.
+  - A 3-step request got a plan and each step ran in order.
+  - "Clear my shopping list" stopped at the permission check and was reported honestly.
+  - An Urdu weather question got an Urdu answer.
+- **Tests:** 16 new unit tests (scripted fake model: denial, two failures, unknown tool, offline), 43 in total, all passing.

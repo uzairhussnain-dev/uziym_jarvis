@@ -116,6 +116,27 @@ def _stream_run(self, user_input, memory_context=None):
 
 _Agent.stream_run = _stream_run
 
+# Native tool-calling agent (agent/ package) replaces jarvise's text ReAct loop.
+# AGENT_ENGINE=jarvise switches back; any crash in the new agent falls back automatically.
+import agent as _native  # noqa: E402
+
+_orig_agent_run = _Agent.run
+
+
+def _agent_run(self, user_input, memory_context=None, stream_callback=None):
+    if os.environ.get("AGENT_ENGINE", "native").lower() == "jarvise":
+        return _orig_agent_run(self, user_input, memory_context=memory_context, stream_callback=stream_callback)
+    try:
+        if getattr(self, "_native", None) is None:
+            self._native = _native.Agent(self.tools, native_system_prompt, _log)
+        return self._native.run(user_input, memory_context or "")
+    except Exception as e:
+        _log.exception(f"Native agent failed ({e}); falling back to jarvise")
+        return _orig_agent_run(self, user_input, memory_context=memory_context, stream_callback=stream_callback)
+
+
+_Agent.run = _agent_run
+
 # ---------------------------------------------------------------- extra context for the model
 # The current date/time + city, and everything the user asked her to remember (lists_memory),
 # go into every prompt, so "what's the date" or "when is my sister's birthday" need no tool.
@@ -126,14 +147,25 @@ import lists_memory  # noqa: E402
 _orig_build = _pb.PromptBuilder.build
 
 
-def _build(self, user_input=None, memory_context="", vector_context=None):
-    self.system_prompt = _pb.SYSTEM_PROMPT.replace("{PERSONA}", identity.persona_prompt())
+def context_lines():
+    """Date/time, city and remembered facts - added to every prompt (both agents)."""
     now = _dt.now().astimezone()
     extra = [f"Current local date and time: {now.strftime('%A %d %B %Y, %I:%M %p')} "
              f"({os.environ.get('CITY_TZ') or 'local time'}). The user lives in {os.environ.get('CITY') or 'Lahore'}."]
     mb = lists_memory.prompt_block()
     if mb:
         extra.append(mb)
+    return extra
+
+
+def native_system_prompt():
+    return "\n\n".join([identity.persona_prompt(), os.environ.get("REPLY_STYLE") or identity.style_prompt(),
+                        *context_lines()])
+
+
+def _build(self, user_input=None, memory_context="", vector_context=None):
+    self.system_prompt = _pb.SYSTEM_PROMPT.replace("{PERSONA}", identity.persona_prompt())
+    extra = context_lines()
     memory_context = "\n\n".join(x for x in [memory_context or "", *extra] if x)
     return _orig_build(self, user_input=user_input, memory_context=memory_context, vector_context=vector_context)
 
@@ -246,6 +278,8 @@ def speech_level():
 
 
 def notify_ui(kind, text):
+    if kind == "agent":
+        print(f"{DIM}  {text}{RESET}", flush=True)
     if kind in ("sys", "jarvis"):
         print(f"\n{CYAN}{ASSISTANT_NAME}: {text}{RESET}" if kind == "jarvis" else f"\n{DIM}{text}{RESET}",
               flush=True)
@@ -333,6 +367,7 @@ def apply_audio_devices():
 
 
 permissions.ANNOUNCER[0] = lambda text: say(text, show=False)
+_native.LISTENERS.append(lambda kind, text: notify_ui("agent", f"{kind}: {text}"))
 
 
 # ---------------------------------------------------------------- dictation
@@ -640,6 +675,22 @@ def _route(self, user_input):
 
 
 _router.CommandRouter.route = _route
+
+# Instant (no-AI) commands obey the same permission levels as the agent.
+from agent.tools import level_for as _level_for, describe_call as _describe_call  # noqa: E402
+_orig_exec_direct = _router.CommandRouter.execute_direct
+
+
+def _execute_direct(self, result):
+    args = result.tool_args or {}
+    level = _level_for(result.tool_name or "", args)
+    if level > permissions.AUTO and not permissions.request(
+            f"run {_describe_call(result.tool_name, args)}", json.dumps(args, ensure_ascii=False), level):
+        return permissions.DENIED
+    return _orig_exec_direct(self, result)
+
+
+_router.CommandRouter.execute_direct = _execute_direct
 
 
 # ---------------------------------------------------------------- push-to-talk

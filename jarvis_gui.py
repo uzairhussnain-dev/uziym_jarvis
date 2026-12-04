@@ -894,6 +894,15 @@ class App:
                         self.add("jarvis", text)
                     elif k == "sys":
                         self.add("sys", text)
+                    elif k == "agent":
+                        kind2, _, detail = text.partition(": ")
+                        if kind2 == "plan":
+                            self.add("sys", "Plan:\n" + detail)
+                        elif kind2 == "tool":
+                            self.add("sys", "→ " + detail)
+                            self.tool_status = ("Running " + detail.split("(")[0].replace("_", " ") + "…", time.time())
+                        elif kind2 == "error":
+                            self.add("sys", "Problem: " + detail)
                     elif k == "typed":
                         self.add("typed", "typed: " + text.replace("\n", " | ").strip())
                     elif k == "dictation":
@@ -966,8 +975,12 @@ class App:
         color = STATE_COLOR[self.state]
         self.status.configure(text=label, fg=color)
         last_backup = J.groq_llm.STATUS.get("last_backup", 0)
-        self.sub.configure(text=f"last answer came from the backup model ({J.groq_llm.backup_model()})"
-                                if now - last_backup < 90 else "")
+        ts = getattr(self, "tool_status", ("", 0))
+        if self.state == "Thinking" and now - ts[1] < 30:
+            self.sub.configure(text=ts[0], fg=AMBER)
+        else:
+            self.sub.configure(text=f"last answer came from the backup model ({J.groq_llm.backup_model()})"
+                                    if now - last_backup < 90 else "", fg=MUTED)
         self.model_lbl.configure(text=f"Groq · {J.GROQ_MODEL}")
         self.talk.configure(text="■  Stop" if J.PTT.recording else "●  Talk",
                             bg=GREEN if J.PTT.recording else CYAN)

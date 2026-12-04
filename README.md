@@ -411,6 +411,19 @@ These press keys in the window that's in front, usually your browser.
 - **A smaller tool list.** Every tool's description is sent with every question, so the descriptions are short. jarvise tools that can't work here were removed: Outlook and Gmail (no login set up), multi-agent, planner, the code runner and research. The tool list went from about 1,560 to about 980 tokens per question.
 - **If both models are out,** she says how long to wait: *"Groq's free limit is used up for now. Please try again in 40 seconds."*
 
+### How she thinks (the agent)
+Questions that aren't instant commands go to Uziym's own agent (`agent/`), which uses Groq's **native tool calling**:
+1. **Intent (local, free):** works out which tool groups the request needs (weather / reminders / apps / system / keys / lists / WhatsApp / web …), and sends only those tools to Groq. That keeps each question small for the free limit.
+2. **Plan:** a request with several steps (*"open YouTube, then set the volume to 30, and after that add milk to my shopping list"*) first gets a short plan. The plan appears in the window.
+3. **Execute:** she calls the tools, several in a row or at the same time. Each call is shown in the window as `→ weather(city="Karachi")`, and the status line says what's running.
+4. **Observe and recover:** tool results go back to the model. A failed tool is reported to the model, which may try another way. A network or timeout failure is retried once. The same tool failing twice stops the task with an honest message. Rate limits switch to the backup model.
+5. **Answer:** she never claims something was done if a tool failed or you didn't allow it.
+
+**Follow-ups and safety:**
+- **Follow-ups:** she keeps the last 4 exchanges, so *"And in Islamabad?"* works.
+- **Permissions:** every tool call, and every instant command, passes the permission levels first. For example, *"clear my shopping list"* asks you.
+- **Switching back:** `AGENT_ENGINE=jarvise` in `jarvis.conf` switches back to the old jarvise text loop. If the new agent ever crashes, she falls back to jarvise by herself.
+
 ## 7. Offline mode
 
 If the internet is down, she notices within seconds. The window shows **Offline** with a red orb.
@@ -442,6 +455,7 @@ All of these live in `~/jarvis/jarvis.conf`, which has no secrets. Restart Uziym
 | `PERSONALITY`, `RESPONSE_STYLE`, `REPLY_LANGUAGE` | friendly…, short, auto | Personality and answer style (also in Settings → Identity). |
 | `SPEECH_SPEED`, `THEME` | 1.0, midnight | Kokoro speed; window theme. |
 | `ALLOWED_DIRS` | ~ | Folders she may work in without level-3 approval. |
+| `AGENT_ENGINE` | native | `native` (agent/, tool calling) or `jarvise` (old text loop). |
 | `DICTATION_PAUSE_SECONDS`, `DICTATION_TIMEOUT` | 0.9, 60 | Dictation. |
 
 **Personal data** is in `~/jarvis/data/`, which is never committed to git:
@@ -520,6 +534,7 @@ For the app-menu entry, copy `jarvis.desktop.example` to `~/.local/share/applica
 | `settings.py` | Settings changed in the window. |
 | `identity.py` | Name, wake words, personality, style, language, voices, speed, theme: one place, live updates. |
 | `permissions.py` | Safety levels 1–3, confirmation dialogs, `data/actions.log`. |
+| `agent/` | The agent: `intent.py` (tool groups, multi-step?), `planner.py`, `executor.py` (tool loop, permissions, retries), `tools.py` (schemas, groups, levels). |
 | `tests/` | `venv/bin/python -m pytest tests` (runs on temporary data, never your real files). |
 | `docs/UPGRADE_PLAN.md` | Audit and phase plan for the big upgrade. |
 | `selftest.py` | `--check`. |

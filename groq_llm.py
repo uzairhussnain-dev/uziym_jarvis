@@ -72,6 +72,14 @@ def mark_offline():
 
 
 # ---------------------------------------------------------------- helpers
+def strip_think(text):
+    """Remove the model's hidden reasoning, including a stray closing </think> without an opening tag."""
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
+    if "</think>" in text:
+        text = text.split("</think>")[-1]
+    return text.strip()
+
+
 def failed_tool_call_to_text(err):
     """gpt-oss sometimes emits a *native* tool call (Groq error tool_use_failed).
     Turn it into jarvise's text format:  Action: tool_name: {json}"""
@@ -131,7 +139,7 @@ def _content(r):
         fn = msg["tool_calls"][0].get("function", {})
         content = failed_tool_call_to_text({"failed_generation": json.dumps(
             {"name": fn.get("name"), "arguments": fn.get("arguments") or "{}"})})
-    return re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
+    return strip_think(content)
 
 
 # ---------------------------------------------------------------- main entry
@@ -212,3 +220,68 @@ def ask(system, user, max_tokens=500, temperature=0.3):
     """One-shot question (used by tools: translate, fix grammar, summarise)."""
     msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     return chat(msgs, max_tokens=max_tokens, temperature=temperature)
+
+
+# ---------------------------------------------------------------- native tool calling (agent/)
+def chat_tools(messages, tools, max_tokens=500, temperature=0.3, log=None, timeout=60):
+    """Groq chat with native tool calling. Returns (message_dict, model_used).
+    message_dict has "content" and maybe "tool_calls"; on failure model_used is
+    "offline" / "limit" / "error" and content explains it. Same backup logic as chat()."""
+    if not net_ok():
+        return {"content": OFFLINE_MSG}, "offline"
+    primary, backup = primary_model(), backup_model()
+    order = [primary] + ([backup] if backup and backup != primary else [])
+    if len(order) == 2 and (time.time() < STATUS["primary_blocked_until"] or os.environ.get("FORCE_BACKUP") == "1"):
+        order.reverse()
+    headers = {"Authorization": f"Bearer {key()}"}
+    waits, last_err = [], ""
+    for i, m in enumerate(order):
+        payload = _payload(m, messages, max_tokens, temperature)
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        for attempt in range(3):
+            try:
+                r = requests.post(f"{API}/chat/completions", json=payload, headers=headers, timeout=timeout)
+            except requests.exceptions.ConnectionError:
+                mark_offline()
+                return {"content": OFFLINE_MSG}, "offline"
+            except requests.exceptions.RequestException as e:
+                last_err = type(e).__name__
+                break
+            if r.status_code == 200:
+                r.encoding = "utf-8"
+                msg = (r.json().get("choices") or [{}])[0].get("message") or {}
+                msg["content"] = strip_think(msg.get("content") or "")
+                if msg.get("tool_calls") or msg["content"]:
+                    STATUS["last_model"] = m
+                    if m != primary:
+                        STATUS["last_backup"] = time.time()
+                    return msg, m
+                last_err = "empty reply"
+                break
+            if r.status_code == 429:
+                wait = _retry_after(r)
+                if m == primary:
+                    STATUS["primary_blocked_until"] = time.time() + min(max(wait, 5.0), 120.0)
+                if log:
+                    log.warning(f"Groq rate limit on {m} (retry after {wait:.0f}s)")
+                if i == len(order) - 1 and wait <= 12 and attempt < 2:
+                    time.sleep(max(wait, 1.5))
+                    continue
+                waits.append(wait)
+                last_err = "rate"
+                break
+            try:
+                err = r.json().get("error", {}) or {}
+            except Exception:
+                err = {}
+            last_err = str(err.get("message") or f"HTTP {r.status_code}")[:200]
+            if log:
+                log.error(f"Groq error on {m}: {last_err}")
+            if r.status_code in (401, 403):
+                return {"content": "Sorry, Groq rejected the API key."}, "error"
+            break
+    if last_err == "rate":
+        return {"content": f"Groq's free limit is used up for now. Please try again in {_human_wait(min(waits))}."}, "limit"
+    return {"content": f"Sorry, Groq returned an error: {last_err or 'no answer'}."}, "error"
