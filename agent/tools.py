@@ -20,15 +20,19 @@ GROUPS = {
     "lists": ["list_add", "list_show", "list_remove", "list_clear", "list_memories", "forget"],
     "apps": ["open_app", "open_website", "play_youtube", "open_folder", "find_file"],
     "system": ["volume", "brightness", "media", "lock_screen", "battery", "bluetooth", "do_not_disturb",
-               "screenshot", "system_monitor"],
-    "keys": ["type_text", "copy_text", "browser_keys", "press_keys", "selected_text", "dictation"],
+               "screenshot", "system_monitor", "system_stats", "top_processes", "wifi", "power", "screen_record",
+               "close_app", "kill_process", "window"],
+    "keys": ["type_text", "copy_text", "browser_keys", "press_keys", "selected_text", "dictation", "window",
+             "clipboard_history", "clipboard_paste", "clipboard_clear"],
+    "mouse": ["mouse", "window"],
     "comms": ["whatsapp", "save_contact", "remove_contact", "list_contacts"],
     "web": ["web_search", "browser"],
     "settings": ["set_english_voice"],
 }
 # tools never offered to the native agent (replaced by better ones, or need setup we don't have)
 HIDDEN = {"filesystem", "get_working_directory"}
-LEVELS = {"list_clear": P.CONFIRM, "remove_contact": P.CONFIRM, "lock_screen": P.AUTO}
+LEVELS = {"list_clear": P.CONFIRM, "remove_contact": P.CONFIRM, "lock_screen": P.AUTO,
+          "close_app": P.CONFIRM, "kill_process": P.EXPLICIT}
 
 
 def level_for(name, args):
@@ -37,6 +41,12 @@ def level_for(name, args):
     if name == "forget" and str(args.get("query", "")).strip().lower() in ("everything", "all", "everything about me"):
         lvl = P.CONFIRM
     if name == "cancel_reminder" and str(args.get("which", "")).lower() in ("all", "everything"):
+        lvl = P.CONFIRM
+    if name == "power":
+        lvl = P.CONFIRM if str(args.get("action", "")).lower() in ("suspend", "sleep") else P.EXPLICIT
+    if name == "wifi" and str(args.get("action", "")).lower() in ("off", "disable"):
+        lvl = P.CONFIRM
+    if name == "window" and args.get("action") == "close":
         lvl = P.CONFIRM
     if name == "browser_keys" and args.get("action") == "close_window":
         lvl = P.CONFIRM

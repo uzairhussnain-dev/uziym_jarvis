@@ -317,6 +317,29 @@ These press keys in the window that's in front, usually your browser.
 
 **For safety, she can't** run shell commands, run code, delete or move files, shut down, send messages by herself, or control the mouse.
 
+### 3.17a Windows, programs, system, Wi-Fi, recording, power, clipboard, mouse
+
+| Say | Does | Permission |
+|---|---|---|
+| "Minimize this window" / "Maximize" / "Restore the window" | GNOME shortcuts on the window in front | automatic |
+| "Next workspace" / "Previous workspace" / "Move this window to the next workspace" / "Show all windows" / "Show apps" | workspaces and overview | automatic |
+| "Close Firefox" / "Quit VS Code" | asks the program to close, so it can save or ask you | **Yes / No** |
+| "Force close Chrome" / "Kill chrome" | stops it (only if closing didn't work) | **type "yes"** |
+| "CPU usage" / "How much RAM is left?" / "Disk space" / "Laptop temperature" | CPU, RAM, disk, temperature, uptime | automatic |
+| "What's using my CPU?" / "Top processes by memory" | the 5 heaviest programs | automatic |
+| "Wi-Fi status" / "List Wi-Fi networks" / "Turn on Wi-Fi" | Wi-Fi | automatic |
+| "Turn off Wi-Fi" | Wi-Fi off (she warns that she'll be offline) | **Yes / No** |
+| "Record my screen" / "Stop recording" | GNOME's recorder, saved in **Videos → Screencasts**; stops by itself after an hour | automatic |
+| "Sleep" / "Suspend" | sleep | **Yes / No** |
+| "Shut down the laptop" / "Restart" / "Log out" | after 4 seconds | **type "yes"** |
+| "Clipboard history" / "Paste item 2" / "Clear clipboard history" | the last 25 things you copied | automatic |
+| "Click" / "Double click" / "Right click" / "Move the mouse left 300" / "Move the mouse to the middle" / "Scroll down with the mouse" | mouse | automatic |
+
+- **Protected programs:** the desktop itself, system services (gnome-*, gsd-*, pipewire, systemd, …) and Uziym can never be closed or stopped by voice. Force-stopping needs the exact program name.
+- **Clipboard history** is kept **only in memory** while the window runs. It's never written to disk, and it's empty after a restart.
+- **The mouse** uses GNOME's Remote Desktop + screen-share permission. You allowed it once, and the token is in `data/portal_token_pointer` (delete it to revoke). With it, clicks can go to exact screen positions, which Phase 7 (screen reading) will use for *"click the Save button"*.
+- **Wayland limit:** apps can't list other windows or read their titles, so "which windows are open?" will come with screen reading (Phase 7).
+
 ### 3.17 Time and date
 
 | Say | She answers |
@@ -535,6 +558,8 @@ For the app-menu entry, copy `jarvis.desktop.example` to `~/.local/share/applica
 | `identity.py` | Name, wake words, personality, style, language, voices, speed, theme: one place, live updates. |
 | `permissions.py` | Safety levels 1–3, confirmation dialogs, `data/actions.log`. |
 | `agent/` | The agent: `intent.py` (tool groups, multi-step?), `planner.py`, `executor.py` (tool loop, permissions, retries), `tools.py` (schemas, groups, levels). |
+| `system_control.py` | Windows, workspaces, closing / force-stopping programs, CPU / RAM / disk, processes, Wi-Fi, screen recording, power, clipboard history, mouse. |
+| `pointer_helper.py`, `recorder_helper.py` | Mouse via the GNOME portals; screen recording via GNOME's recorder (system python3-gi). |
 | `tests/` | `venv/bin/python -m pytest tests` (runs on temporary data, never your real files). |
 | `docs/UPGRADE_PLAN.md` | Audit and phase plan for the big upgrade. |
 | `selftest.py` | `--check`. |

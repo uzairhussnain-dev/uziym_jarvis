@@ -317,6 +317,7 @@ class App:
         if (J.identity.get("theme") or "midnight") != "midnight":
             self.apply_theme(J.identity.get("theme"))
         threading.Thread(target=self._net_watch, daemon=True).start()
+        self.root.after(3000, self._clip_watch)
         self.tick()
 
     # ------------------------------------------------ small widgets
@@ -870,6 +871,14 @@ class App:
                 self.engine.pipeline.stop()
         finally:
             os._exit(0)
+
+    def _clip_watch(self):
+        """Clipboard history (memory only): look at the clipboard every 1.5 s."""
+        try:
+            J.system_control.clipboard_record(self.root.clipboard_get())
+        except tk.TclError:
+            pass
+        self.root.after(1500, self._clip_watch)
 
     def _net_watch(self):
         while True:

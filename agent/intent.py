@@ -16,10 +16,13 @@ KEYWORDS = {
             r"کھولو|چلاؤ|گانا|ویڈیو|یوٹیوب|فائل",
     "system": r"volume|louder|quieter|mute|brightness|bright|dim|pause|resume|next song|previous|lock|battery|"
               r"charg|bluetooth|earbuds|headphones|disturb|screenshot|cpu|ram|memory usage|disk|system|"
+              r"wi-?fi|internet|record|shut ?down|restart|reboot|sleep|suspend|log ?out|close|quit|kill|"
+              r"process|program|running|window|workspace|minimi|maximi|"
               r"آواز|روشنی|بیٹری|بلوٹوتھ",
-    "keys": r"\btype\b|write|copy|paste|tab\b|scroll|zoom|full ?screen|go back|refresh|press|key|shortcut|"
+    "keys": r"\btype\b|write|copy|paste|clipboard|tab\b|scroll|zoom|full ?screen|go back|refresh|press|key|shortcut|"
             r"select|translate|grammar|summari[sz]e|explain this|read this|dictat|ٹائپ|لکھو|ترجمہ",
     "comms": r"whats ?app|message|contact|number|send|واٹس ایپ|میسج|نمبر",
+    "mouse": r"mouse|cursor|pointer|click|double.?click|right.?click|کلک|ماؤس",
     "web": r"search|google|look up|find out|latest|who is|what is the price|website|online|internet|تلاش",
     "settings": r"voice",
 }

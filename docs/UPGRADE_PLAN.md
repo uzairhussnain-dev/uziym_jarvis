@@ -60,7 +60,7 @@ Written 2026-12-04 before any code changes. Status markers: **[done]** fully wor
 |---|---|---|
 | **1 Foundation** [done 2026-12-04] | `identity.py` (central, live-updating name / wake words / personality / style / language / voice / speed / pitch / theme); remove hard-coded names; **`permissions.py`** (levels 1–3, GUI + voice confirmation, audit log `data/actions.log`); tabbed Settings dashboard (Identity, Voice, Devices, Permissions, …); mic / speaker device selection; pytest scaffold | — |
 | **2 Agent layer** [done 2026-12-04] | `agent/` package: intent → tool-group selection → plan → execute → observe → retry / recover → final answer, with Groq **native tool calling** (gpt-oss) and only the relevant tool groups per request (token budget); progress shown in the window; jarvise stays the fallback | 1 |
-| **3 OS control** | window and workspace control (GNOME shortcuts via portal), close app (graceful, then confirm kill), Wi-Fi (nmcli), CPU / RAM / disk / processes (psutil), screen recording (GNOME built-in), restart / shutdown (level 3), clipboard history, mouse via portal pointer (new Allow) | 1 |
+| **3 OS control** [done 2026-12-04] | window and workspace control (GNOME shortcuts via portal), close app (graceful, then confirm kill), Wi-Fi (nmcli), CPU / RAM / disk / processes (psutil), screen recording (GNOME built-in), restart / shutdown (level 3), clipboard history, mouse via portal pointer (new Allow) | 1 |
 | **4 Files** | file agent limited to allowed folders: create, rename, move, copy, delete (confirmation, to Trash), read PDF / DOCX / TXT / MD, summarise, zip / unzip, duplicates, organise Downloads, recent files | 1, 2 |
 | **5 Developer** | project registry (memory), open in VS Code, terminal runner (level 2, output captured, long-running servers as managed background jobs with stop / restart), git status / log / diff / branch / commit / pull / push, error → analyse → propose patch → approve → apply → run tests | 1, 2, 4 |
 | **6 Browser** | visible Playwright browser with its own profile, multi-step tasks (navigate, read, extract, fill, download); confirmation before submitting forms, purchases or posting | 1, 2 |
@@ -101,3 +101,16 @@ See the questions asked in the session: avatar technology and character, and the
   - "Clear my shopping list" stopped at the permission check and was reported honestly.
   - An Urdu weather question got an Urdu answer.
 - **Tests:** 16 new unit tests (scripted fake model: denial, two failures, unknown tool, offline), 43 in total, all passing.
+
+**Phase 3 (done, 2026-12-04)**
+- **Built:** `system_control.py` covering windows and workspaces (GNOME shortcuts), close app (polite, level 2), force stop (level 3, exact name, protected system families), system stats, top processes, Wi-Fi (off = level 2), screen recording (GNOME Screencast D-Bus held open by `recorder_helper.py`), power (suspend level 2; shutdown / restart / logout level 3), clipboard history (memory only, recorded by the window) and the mouse (`pointer_helper.py`: RemoteDesktop pointer + ScreenCast stream for absolute clicks). Instant phrases, agent groups and permission levels are wired in. `type_helper` now holds modifiers briefly, which GNOME needs for Super shortcuts.
+- **Verified live on this laptop:**
+  - A test window was maximised and restored (1854x1011 and back).
+  - It was minimised: a screenshot pixel check showed it gone. This also confirmed the screenshot key.
+  - A 2-second screen recording was made, then deleted.
+  - Real CPU / RAM / disk, processes and Wi-Fi status were read.
+  - Dummy programs were closed and force-stopped.
+  - After the user granted the mouse permission, left click, double click, right click and scrolling all hit a test window.
+- **Incident during testing:** a protection test stopped `gnome-shell-calendar-server` (a helper GNOME restarts automatically) because a name prefix matched. Fixed: exact names for force stop, protected prefixes, and the test now uses fake processes. The main desktop was not affected.
+- **Tests:** 71 in total, all passing.
+- **Not possible on Wayland:** listing or naming other windows. Planned via screen reading in Phase 7.

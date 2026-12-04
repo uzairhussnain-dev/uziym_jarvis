@@ -165,8 +165,11 @@ def press_combo(sess, combo):
     for _ in range(times):
         for m in mods:
             _key(sess, m, 1)
+            time.sleep(0.03)            # GNOME treats Super specially if it isn't held a moment
         _key(sess, key, 1)
+        time.sleep(0.02)
         _key(sess, key, 0)
+        time.sleep(0.02)
         for m in reversed(mods):
             _key(sess, m, 0)
         time.sleep(0.015)

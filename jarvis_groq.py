@@ -235,6 +235,7 @@ def _get_date(args=None):
 
 
 import pc_control  # noqa: E402
+import system_control  # noqa: E402
 import reminders  # noqa: E402
 import daily_info  # noqa: E402
 
@@ -639,7 +640,7 @@ def _registry(*a, **kw):
         reg.unregister(_name)
     reg.register("get_time", _get_time, 'Current time. Args: {"timezone": "Asia/Kolkata"} (omit for local time)')
     reg.register("get_date", _get_date, "Today's date. Args: {}")
-    for _name, (_fn, _desc) in {**pc_control.TOOLS, **reminders.TOOLS, **daily_info.TOOLS,
+    for _name, (_fn, _desc) in {**pc_control.TOOLS, **system_control.TOOLS, **reminders.TOOLS, **daily_info.TOOLS,
                                 **lists_memory.TOOLS, **ENGINE_TOOLS}.items():
         reg.register(_name, _fn, _desc)           # lists_memory replaces jarvise's forgetful remember/recall
     return reg
@@ -658,7 +659,7 @@ _orig_route = _router.CommandRouter.route
 def match_direct(user_input):
     raw = NAME_PREFIX_RX.sub("", user_input.strip())
     return (_engine_direct(raw) or reminders.match_direct(raw) or lists_memory.match_direct(raw)
-            or daily_info.match_direct(raw) or pc_control.match_direct(user_input))
+            or daily_info.match_direct(raw) or system_control.match_direct(raw) or pc_control.match_direct(user_input))
 
 
 def _route(self, user_input):
