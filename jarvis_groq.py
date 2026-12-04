@@ -52,6 +52,8 @@ TEXT_ONLY = "--text-only" in argv
 sys.argv = [sys.argv[0], "--way", *argv]        # --way => cloud provider path
 
 import settings  # noqa: E402
+import identity  # noqa: E402
+import permissions  # noqa: E402
 import groq_llm  # noqa: E402
 
 # ---------------------------------------------------------------- import jarvise
@@ -65,21 +67,17 @@ def _prompt_way():
 jmain.prompt_way = _prompt_way
 
 # ---------------------------------------------------------------- persona / names
-ASSISTANT_NAME = os.environ.get("ASSISTANT_NAME", "Fatima").strip()
-APP_NAME = os.environ.get("APP_NAME", "Uziym").strip()
-GREETING = os.environ.get("GREETING", f"Hello, I am {ASSISTANT_NAME}, your Jarvis.").strip()
-# names that wake her (besides "hey jarvis"), e.g. WAKE_NAMES=fatima
-WAKE_NAMES = [n.strip().lower() for n in os.environ.get("WAKE_NAMES", ASSISTANT_NAME).split(",") if n.strip()]
+# Everything comes from identity.py (jarvis.conf + Settings) and is updated live by _apply_identity().
 import re as _re  # noqa: E402
 _re_mod = _re
-_NAMES_RX = "|".join(["jarvis"] + [_re.escape(n) for n in WAKE_NAMES])
-NAME_PREFIX_RX = _re.compile(rf"^\s*(?:(?:hey|hi|hello|ok(?:ay)?),?\s+)?(?:{_NAMES_RX})\b[\s,.!]*", _re.I)
+ASSISTANT_NAME = identity.name()
+APP_NAME = identity.app_name()
+GREETING = identity.greeting()
+WAKE_NAMES = identity.wake_names()
+NAME_PREFIX_RX = identity.name_prefix_rx()
 
 import brain.prompt_builder as _pb  # noqa: E402
-_pb.SYSTEM_PROMPT = _pb.SYSTEM_PROMPT.replace(
-    "You are JARVIS, a helpful AI assistant.",
-    f"You are {ASSISTANT_NAME}, the user's friendly female AI voice assistant - their personal "
-    f"'Jarvis' (the app is called {APP_NAME}). If asked your name, say you are {ASSISTANT_NAME}.").replace(
+_pb.SYSTEM_PROMPT = _pb.SYSTEM_PROMPT.replace("You are JARVIS, a helpful AI assistant.", "{PERSONA}").replace(
     "Available: search_web, get_time, get_date, browser, filesystem, execute_code, remember, recall, "
     "google_calendar, google_email, calendar_email, research, multi_agent, planner",
     "The available tools are listed at the end of the user's message. Use a tool only when needed.")
@@ -90,15 +88,10 @@ _pb.SYSTEM_PROMPT = _pb.SYSTEM_PROMPT.replace(
 from loguru import logger as _log  # noqa: E402
 from brain.providers import cloud as _cloud  # noqa: E402
 
-REPLY_STYLE = os.environ.get("REPLY_STYLE",
-                             "Reply in the same language the user used (if they speak Urdu, answer in Urdu "
-                             "script). Keep answers short: 1-2 sentences, because they are spoken aloud. "
-                             "Never use emoji.")
-
-
 def _chat(self, messages, model=None, temperature=0.7):
-    if REPLY_STYLE and messages and messages[0].get("role") == "system":
-        messages = [{**messages[0], "content": messages[0]["content"] + "\n\n" + REPLY_STYLE}, *messages[1:]]
+    style = os.environ.get("REPLY_STYLE") or identity.style_prompt()
+    if style and messages and messages[0].get("role") == "system":
+        messages = [{**messages[0], "content": messages[0]["content"] + "\n\n" + style}, *messages[1:]]
     text, _used = groq_llm.chat(messages, temperature=temperature, model=model or self._model,
                                 session=self._session, log=_log)
     return {"message": {"content": text}}
@@ -134,6 +127,7 @@ _orig_build = _pb.PromptBuilder.build
 
 
 def _build(self, user_input=None, memory_context="", vector_context=None):
+    self.system_prompt = _pb.SYSTEM_PROMPT.replace("{PERSONA}", identity.persona_prompt())
     now = _dt.now().astimezone()
     extra = [f"Current local date and time: {now.strftime('%A %d %B %Y, %I:%M %p')} "
              f"({os.environ.get('CITY_TZ') or 'local time'}). The user lives in {os.environ.get('CITY') or 'Lahore'}."]
@@ -219,9 +213,14 @@ SPEECH_LOG = deque(maxlen=60)                                  # (start time, au
 # Conversation mode: after Jarvis answers a *spoken* question it listens again for a
 # follow-up (no wake word needed). "thanks" / "that's all" ends the conversation.
 FOLLOW = {"enabled": settings.get_bool("conversation_mode"), "voice_turn": 0.0, "pending": False}
-_END_RX = _re.compile(r"^(?:ok(?:ay)?,?\s*)?(?:thanks?(?: you)?|thank you(?: jarvis| fatima)?|that'?s all|that is all|"
-                      r"bye|goodbye|stop|nothing|no thanks|never ?mind|shukriya|شکریہ|بس|خدا حافظ|اللہ حافظ)"
-                      r"[\s.!,]*(?:jarvis|fatima)?[\s.!]*$", _re.I)
+def _end_rx():
+    names = "|".join(_re.escape(n) for n in WAKE_NAMES + ["jarvis"])
+    return _re.compile(rf"^(?:ok(?:ay)?,?\s*)?(?:thanks?(?: you)?|thank you|that'?s all|that is all|"
+                       rf"bye|goodbye|stop|nothing|no thanks|never ?mind|shukriya|شکریہ|بس|خدا حافظ|اللہ حافظ)"
+                       rf"[\s.!,]*(?:{names})?[\s.!]*$", _re.I)
+
+
+_END_RX = _end_rx()
 WAKE_STATE = {"enabled": True, "running": False}   # GUI can toggle the wake word
 LEVEL = {"rms": 0.0}      # live mic level (from the wake-word stream), for the GUI meter
 UI_LISTENERS = []         # fn(kind, text): "jarvis" (proactive speech), "sys", "dictation", "typed"
@@ -268,6 +267,72 @@ def say(text, show=True):
 
 def _ding():
     threading.Thread(target=reminders.play_sound, args=(DING,), daemon=True).start()
+
+
+# ---------------------------------------------------------------- live identity / devices
+_SPOTTER = [None]
+settings.DEFAULTS.setdefault("mic_device", ("MIC_DEVICE", ""))
+settings.DEFAULTS.setdefault("groq_tts_voice", ("GROQ_TTS_VOICE", "hannah"))
+settings.DEFAULTS.setdefault("speaker_device", ("SPEAKER_DEVICE", ""))
+
+
+def _apply_tts(pipe):
+    """Kokoro voice + speed from identity (language follows the voice: bf_ = British, af_ = American)."""
+    tts = getattr(pipe, "_tts", None)
+    if tts is None:
+        return
+    v = identity.get("tts_voice") or "bf_emma"
+    tts._voice = v
+    tts._language_code = "b" if v.startswith("b") else "a"
+    tts._speed = identity.speech_speed()
+
+
+def _apply_identity(changed):
+    """Called when Settings change the name, wake words, voice... (no restart needed)."""
+    global ASSISTANT_NAME, APP_NAME, GREETING, WAKE_NAMES, NAME_PREFIX_RX, _END_RX
+    ASSISTANT_NAME, APP_NAME, GREETING = identity.name(), identity.app_name(), identity.greeting()
+    WAKE_NAMES = identity.wake_names()
+    NAME_PREFIX_RX = identity.name_prefix_rx()
+    _END_RX = _end_rx()
+    pc_control._NAME_RX = NAME_PREFIX_RX
+    if _SPOTTER[0] is not None:
+        _SPOTTER[0].names = WAKE_NAMES
+    if _PIPE[0] is not None:
+        _apply_tts(_PIPE[0])
+    _log.info(f"Identity updated: {sorted(changed)}")
+
+
+identity.on_change(_apply_identity)
+pc_control._NAME_RX = NAME_PREFIX_RX
+
+
+def audio_devices():
+    """[(index, name, max_in, max_out)] for the Settings window."""
+    try:
+        import sounddevice as sd
+        return [(i, d["name"], d["max_input_channels"], d["max_output_channels"])
+                for i, d in enumerate(sd.query_devices())]
+    except Exception:
+        return []
+
+
+def apply_audio_devices():
+    """Use the microphone / speaker chosen in Settings (by name; empty = system default)."""
+    try:
+        import sounddevice as sd
+    except Exception:
+        return
+    want_in, want_out = settings.get("mic_device") or "", settings.get("speaker_device") or ""
+    cur_in, cur_out = sd.default.device if isinstance(sd.default.device, (list, tuple)) else (None, None)
+    for i, n, mi, mo in audio_devices():
+        if want_in and n == want_in and mi > 0:
+            cur_in = i
+        if want_out and n == want_out and mo > 0:
+            cur_out = i
+    sd.default.device = (cur_in, cur_out)
+
+
+permissions.ANNOUNCER[0] = lambda text: say(text, show=False)
 
 
 # ---------------------------------------------------------------- dictation
@@ -713,12 +778,12 @@ if not TEXT_ONLY:
     kdir = HOME / "models" / "kokoro"
     vtts.DEFAULT_MODEL_PATH = str(kdir / "kokoro-v1.0.int8.onnx")
     vtts.DEFAULT_VOICES_PATH = str(kdir / "voices-v1.0.bin")
-    _voice = os.environ.get("TTS_VOICE", "bf_emma")
     _orig_init = vp.VoicePipeline.__init__
 
     def _vp_init(self, *a, **kw):
-        kw.setdefault("tts_voice", _voice)
+        kw.setdefault("tts_voice", identity.get("tts_voice") or "bf_emma")
         _orig_init(self, *a, **kw)
+        _apply_tts(self)
         if self._tts is None:
             print(f"{DIM}Kokoro TTS unavailable -> using espeak-ng{RESET}")
         reminders.SPEAKER[0] = self.speak_streaming          # reminders are spoken aloud
@@ -741,9 +806,8 @@ if not TEXT_ONLY:
 
     # Urdu voice (Microsoft neural via edge-tts, online). ur-IN-GulNeural is far more
     # reliable than ur-PK-Uzma/Asad. Pitch/rate make it sound "cute".
-    URDU_VOICE = os.environ.get("URDU_VOICE", "ur-IN-GulNeural")
-    URDU_PITCH = os.environ.get("URDU_PITCH", "+32Hz")
-    URDU_RATE = os.environ.get("URDU_RATE", "+10%")
+    def _uv(key):                                   # live: Settings can change them
+        return identity.get(key) or identity.FIELDS[key][1]
     MIXED_EN_VOICE = os.environ.get("URDU_ENGLISH_VOICE", "en-IN-NeerjaNeural")  # English words inside Urdu
 
     def _espeak_ur(text):
@@ -784,6 +848,7 @@ if not TEXT_ONLY:
     def _speak_urdu(pipe, text, gen):
         """Urdu reply -> cute neural voice, English words in a matching English voice,
         3 retries per piece; only a piece that still fails falls back to espeak-ng."""
+        URDU_VOICE, URDU_PITCH, URDU_RATE = _uv("urdu_voice"), _uv("urdu_pitch"), _uv("urdu_rate")
         if URDU_VOICE == "espeak" or not groq_llm.net_ok():
             return _espeak_ur(text)
         import asyncio
@@ -869,7 +934,8 @@ if not TEXT_ONLY:
     def _groq_tts(chunk):
         r = _requests.post("https://api.groq.com/openai/v1/audio/speech",
                            headers={"Authorization": f"Bearer {GROQ_KEY}"},
-                           json={"model": GROQ_TTS_MODEL, "voice": GROQ_TTS_VOICE, "input": chunk,
+                           json={"model": GROQ_TTS_MODEL, "voice": settings.get("groq_tts_voice") or GROQ_TTS_VOICE,
+                                 "input": chunk,
                                  "response_format": "wav"}, timeout=25)
         if r.status_code != 200:
             try:
@@ -1051,7 +1117,7 @@ if not TEXT_ONLY:
         if lang == "ur":
             data["prompt"] = "یہ اردو میں گفتگو ہے۔"   # neutral hint: "this is an Urdu conversation" (Urdu script)
         elif lang in (None, "en"):
-            data["prompt"] = "Hey Jarvis."
+            data["prompt"] = f"Hey {ASSISTANT_NAME}."
         r = _requests.post("https://api.groq.com/openai/v1/audio/transcriptions",
                            headers={"Authorization": f"Bearer {GROQ_KEY}"},
                            files={"file": ("speech.wav", buf, "audio/wav")}, data=data, timeout=30)
@@ -1145,6 +1211,7 @@ def _wake_loop():
     if WAKE_NAMES:
         try:
             spotter = _NameSpotter(WAKE_NAMES, state, debug)
+            _SPOTTER[0] = spotter
         except Exception as e:
             print(f"“Hey {WAKE_NAMES[0]}” disabled ({e}); “hey jarvis” still works", flush=True)
     while PTT.handler is None:
@@ -1377,6 +1444,7 @@ def _wake_stream(sd, np, vad, model, CH, state, thresh, silence_s, max_s, debug,
 # the hotkey's auto-stop); WAKE_STATE["enabled"] decides whether "Hey Fatima" is listened for.
 WAKE_STATE["enabled"] = WAKE
 if not TEXT_ONLY:
+    apply_audio_devices()
     threading.Thread(target=_wake_loop, daemon=True).start()
 
 

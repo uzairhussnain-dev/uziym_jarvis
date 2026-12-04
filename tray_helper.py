@@ -236,11 +236,16 @@ class Tray:
         self.buf += data
         while b"\n" in self.buf:
             line, self.buf = self.buf.split(b"\n", 1)
-            parts = line.decode("utf-8", "ignore").split()
+            parts = line.decode("utf-8", "ignore").split(maxsplit=1)
             if len(parts) != 2:
                 continue
             what, val = parts
-            if what == "state" and val != self.state:
+            if what == "name":
+                global NAME
+                NAME = val.strip()
+                self.menu_changed()
+                self.emit("/StatusNotifierItem", "org.kde.StatusNotifierItem", "NewToolTip")
+            elif what == "state" and val != self.state:
                 self.state = val
                 self.emit("/StatusNotifierItem", "org.kde.StatusNotifierItem", "NewIcon")
                 self.emit("/StatusNotifierItem", "org.kde.StatusNotifierItem", "NewToolTip")

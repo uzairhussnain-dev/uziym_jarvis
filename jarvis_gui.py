@@ -58,6 +58,12 @@ EMOJI_RX = re.compile("[\U0001F000-\U0001FFFF⌀-⏿☀-➿⬀-⯿️‍]")
 BG, PANEL, BORDER = "#0b1220", "#111a2e", "#1e2a44"
 TEXT, MUTED = "#e5e7eb", "#8b97ad"
 CYAN, GREEN, AMBER, RED, VIOLET, SKY = "#22d3ee", "#34d399", "#fbbf24", "#f87171", "#a78bfa", "#38bdf8"
+THEMES = {   # BG, panels, borders, accent (Ready / Talk); the state colours stay the same
+    "midnight": {"BG": "#0b1220", "PANEL": "#111a2e", "BORDER": "#1e2a44", "CYAN": "#22d3ee"},
+    "ocean": {"BG": "#06171f", "PANEL": "#0b2530", "BORDER": "#15394a", "CYAN": "#38bdf8"},
+    "sakura": {"BG": "#170c14", "PANEL": "#24121e", "BORDER": "#3b1f30", "CYAN": "#f472b6"},
+    "emerald": {"BG": "#06140e", "PANEL": "#0c2118", "BORDER": "#173627", "CYAN": "#2dd4bf"},
+}
 STATE_COLOR = {"Starting": MUTED, "Ready": CYAN, "Listening": GREEN, "Transcribing": AMBER,
                "Thinking": AMBER, "Speaking": SKY, "Dictation": VIOLET, "Offline": RED, "Error": RED,
                "Wake off": MUTED}
@@ -128,10 +134,8 @@ class Engine:
 
     # HITL confirmation from a worker thread -> ask on the Tk thread and wait
     def _confirm(self, message, risk_level="yellow"):
-        box = {"ok": False, "ev": threading.Event()}
-        self.q.put(("confirm", (message, risk_level, box)))
-        box["ev"].wait(120)
-        return box["ok"]
+        level = 3 if str(getattr(risk_level, "value", risk_level)).lower() == "red" else 2
+        return J.permissions.request(str(message), "", level)
 
     def submit(self, text, speak):
         text = (text or "").strip()
@@ -199,6 +203,8 @@ class App:
         J.UI_LISTENERS.append(lambda kind, text: self.q.put(("ui", (kind, text))))
         J.lists_memory.LISTENERS.append(lambda: self.q.put(("lists", None)))
         J.CONTROL_HANDLERS["show"] = lambda: (self.q.put(("show", None)), "shown")[1]
+        J.permissions.CONFIRMER[0] = self.confirm
+        J.identity.on_change(lambda changed: self.q.put(("identity", changed)))
 
         root.title(J.APP_NAME)
         root.geometry("860x700")
@@ -212,10 +218,11 @@ class App:
         self.orb.pack(side="left")
         titles = tk.Frame(head, bg=BG)
         titles.pack(side="left", padx=14, fill="x", expand=True)
-        tk.Label(titles, text=".".join(J.APP_NAME.upper()), fg=TEXT, bg=BG,
-                 font=("Noto Sans", 22, "bold")).pack(anchor="w")
-        tk.Label(titles, text=f"{J.ASSISTANT_NAME} · your Jarvis", fg=MUTED, bg=BG,
-                 font=SMALL).pack(anchor="w")
+        self.title_lbl = tk.Label(titles, text=".".join(J.APP_NAME.upper()), fg=TEXT, bg=BG,
+                                  font=("Noto Sans", 22, "bold"))
+        self.title_lbl.pack(anchor="w")
+        self.name_lbl = tk.Label(titles, text=f"{J.ASSISTANT_NAME} · your Jarvis", fg=MUTED, bg=BG, font=SMALL)
+        self.name_lbl.pack(anchor="w")
         self.status = tk.Label(titles, text="Starting…", fg=MUTED, bg=BG, font=FONT, anchor="w", justify="left",
                                wraplength=480)
         self.status.pack(anchor="w", fill="x", pady=(4, 0))
@@ -288,10 +295,13 @@ class App:
         self.speak_var = tk.BooleanVar(value=True)
         J.WAKE_STATE["enabled"] = WAKE_DEFAULT
         self.conv_var = tk.BooleanVar(value=J.FOLLOW["enabled"])
+        self.opt_checks = []
         for text, var, cmd in [(f"Wake word “Hey {J.ASSISTANT_NAME}”", self.wake_var, self._wake_toggle),
                                ("Conversation mode", self.conv_var, self._conv_toggle),
                                ("Speak typed answers", self.speak_var, None)]:
-            self._check(opt, text, var, cmd).pack(side="left", padx=(0, 14))
+            cb = self._check(opt, text, var, cmd)
+            cb.pack(side="left", padx=(0, 14))
+            self.opt_checks.append(cb)
         self.model_lbl = tk.Label(opt, text="", fg=MUTED, bg=BG, font=("Noto Sans", 9))
         self.model_lbl.pack(side="right")
 
@@ -304,6 +314,8 @@ class App:
         self.engine.start()
         self.entry.focus_set()
         self.start_tray()
+        if (J.identity.get("theme") or "midnight") != "midnight":
+            self.apply_theme(J.identity.get("theme"))
         threading.Thread(target=self._net_watch, daemon=True).start()
         self.tick()
 
@@ -463,61 +475,327 @@ class App:
                       activebackground=PANEL, cursor="hand2",
                       command=lambda: self.add("jarvis", J.lists_memory.list_memories())).pack(side="left", padx=6)
 
-    # ------------------------------------------------ settings
+    # ------------------------------------------------ settings dashboard
+    def _style_ttk(self):
+        from tkinter import ttk
+        st = ttk.Style(self.root)
+        try:
+            st.theme_use("clam")
+        except tk.TclError:
+            pass
+        st.configure("TNotebook", background=BG, borderwidth=0)
+        st.configure("TNotebook.Tab", background=PANEL, foreground=MUTED, padding=(12, 6), borderwidth=0)
+        st.map("TNotebook.Tab", background=[("selected", BORDER)], foreground=[("selected", TEXT)])
+        st.configure("TFrame", background=BG)
+        st.configure("TCombobox", fieldbackground=PANEL, background=BORDER, foreground=TEXT, arrowcolor=TEXT)
+        st.map("TCombobox", fieldbackground=[("readonly", PANEL)], foreground=[("readonly", TEXT)])
+        st.configure("Horizontal.TScale", background=BG, troughcolor=PANEL)
+        return st
+
     def open_settings(self):
+        from tkinter import ttk
         if self.settings_win is not None and self.settings_win.winfo_exists():
             self.settings_win.lift()
             return
+        self._style_ttk()
         w = tk.Toplevel(self.root, bg=BG)
         w.title(f"{J.APP_NAME} settings")
-        w.geometry("520x560")
+        w.geometry("660x700")
+        w.minsize(560, 520)
         self.settings_win = w
-        pad = {"padx": 18, "anchor": "w"}
-        tk.Label(w, text="Settings", fg=TEXT, bg=BG, font=("Noto Sans", 14, "bold")).pack(pady=(14, 6), **pad)
+        nb = ttk.Notebook(w)
+        nb.pack(fill="both", expand=True, padx=12, pady=(12, 0))
+        pad = {"padx": 16, "anchor": "w"}
 
-        def toggle(key, var, after=None):
-            settings.set(key, "1" if var.get() else "0")
-            if after:
-                after(var.get())
+        def tab(title):
+            f = tk.Frame(nb, bg=BG)
+            nb.add(f, text=title)
+            return f
 
-        def row(text, key, after=None, value=None):
-            var = tk.BooleanVar(value=settings.get_bool(key) if value is None else value)
-            self._check(w, text, var, lambda: toggle(key, var, after)).pack(pady=2, **pad)
+        def head(parent, text):
+            tk.Label(parent, text=text, fg=TEXT, bg=BG, font=FONT_B).pack(pady=(12, 2), **pad)
+
+        def note(parent, text):
+            tk.Label(parent, text=text, fg=MUTED, bg=BG, font=("Noto Sans", 9), justify="left",
+                     wraplength=560).pack(**pad)
+
+        def entry(parent, label, value, width=40):
+            row = tk.Frame(parent, bg=BG)
+            row.pack(fill="x", pady=3, **pad)
+            tk.Label(row, text=label, fg=MUTED, bg=BG, font=SMALL, width=16, anchor="w").pack(side="left")
+            e = tk.Entry(row, bg=PANEL, fg=TEXT, insertbackground=TEXT, relief="flat", font=SMALL, width=width)
+            e.insert(0, value)
+            e.pack(side="left", ipady=4, fill="x", expand=True)
+            return e
+
+        def combo(parent, label, values, current, width=34):
+            row = tk.Frame(parent, bg=BG)
+            row.pack(fill="x", pady=3, **pad)
+            tk.Label(row, text=label, fg=MUTED, bg=BG, font=SMALL, width=16, anchor="w").pack(side="left")
+            var = tk.StringVar(value=current)
+            cb = ttk.Combobox(row, textvariable=var, values=values, state="readonly", width=width, font=SMALL)
+            cb.pack(side="left")
+            return var, cb
+
+        def radios(parent, options, current, command):
+            var = tk.StringVar(value=current)
+            for val, text in options:
+                tk.Radiobutton(parent, text=text, value=val, variable=var, command=lambda: command(var.get()),
+                               bg=BG, fg=MUTED, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
+                               font=SMALL, highlightthickness=0, bd=0, wraplength=540,
+                               justify="left").pack(pady=1, **pad)
             return var
 
-        self.wake_var2 = row(f"Wake word “Hey {J.ASSISTANT_NAME}”", "wake_word",
-                             lambda v: (self.wake_var.set(v), self._wake_toggle()), value=self.wake_var.get())
-        row("Conversation mode (listen for a follow-up)", "conversation_mode",
-            lambda v: (self.conv_var.set(v), self._conv_toggle()), value=self.conv_var.get())
-        row(f"Prayer alerts ({os.environ.get('PRAYER_ALERT_MINUTES', '10')} minutes before each prayer)",
-            "prayer_alerts")
-        row("Morning briefing when the laptop starts (before noon)", "briefing_on_start")
-        row("Battery warnings (20% and 10%)", "battery_alerts")
+        def check(parent, text, key, after=None, value=None):
+            var = tk.BooleanVar(value=settings.get_bool(key) if value is None else value)
 
-        tk.Label(w, text="English voice", fg=TEXT, bg=BG, font=FONT_B).pack(pady=(14, 2), **pad)
-        voice = tk.StringVar(value=settings.get("english_voice"))
-        for val, text in (("kokoro", "Emma - offline, on this laptop (default)"),
-                          ("groq", f"{os.environ.get('GROQ_TTS_VOICE', 'hannah').capitalize()} - Groq, online, "
-                                   "more natural (needs a one-time OK in your Groq account)")):
-            tk.Radiobutton(w, text=text, value=val, variable=voice, command=lambda: settings.set("english_voice",
-                                                                                                voice.get()),
-                           bg=BG, fg=MUTED, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT,
-                           font=SMALL, highlightthickness=0, bd=0, wraplength=460, justify="left").pack(pady=1, **pad)
-        tk.Button(w, text="Test voice", font=SMALL, bg=PANEL, fg=TEXT, relief="flat", bd=0, padx=12, pady=4,
-                  activebackground=BORDER, cursor="hand2",
-                  command=lambda: J.say(f"Hello, I am {J.ASSISTANT_NAME}, your Jarvis. This is how I sound.",
-                                        show=False)).pack(pady=(6, 0), **pad)
+            def flip():
+                settings.set(key, "1" if var.get() else "0")
+                if after:
+                    after(var.get())
+            self._check(parent, text, var, flip).pack(pady=2, **pad)
+            return var
 
-        tk.Label(w, text="Info", fg=TEXT, bg=BG, font=FONT_B).pack(pady=(14, 2), **pad)
+        def button(parent, text, cmd, side=None):
+            b = tk.Button(parent, text=text, command=cmd, font=SMALL, bg=PANEL, fg=TEXT, relief="flat", bd=0,
+                          padx=12, pady=4, activebackground=BORDER, cursor="hand2")
+            if side:
+                b.pack(side=side, padx=(0, 8))
+            else:
+                b.pack(pady=(8, 0), **pad)
+            return b
+
+        # ---- Identity
+        t = tab("Identity")
+        head(t, "Who is your assistant?")
+        e_name = entry(t, "Name", J.identity.name())
+        e_app = entry(t, "App name", J.identity.app_name())
+        e_wake = entry(t, "Wake words", J.identity.get("wake_names") or J.identity.name().lower())
+        note(t, "She wakes when a sentence starts with one of these (comma-separated), e.g. “fatima, luna”.")
+        e_greet = entry(t, "Greeting", J.identity.greeting())
+        head(t, "Personality")
+        pers = tk.Text(t, height=3, bg=PANEL, fg=TEXT, insertbackground=TEXT, relief="flat", font=SMALL, wrap="word")
+        pers.insert("1.0", J.identity.get("personality") or J.identity.FIELDS["personality"][1])
+        pers.pack(fill="x", padx=16)
+        head(t, "Answers")
+        style_var = radios(t, [("short", "Short (1-2 sentences, best for voice)"), ("normal", "Normal (up to 4)"),
+                               ("detailed", "Detailed (when the question needs it)")],
+                           J.identity.get("response_style") or "short", lambda v: None)
+        lang_var = radios(t, [("auto", "Reply in the language I speak (English / Urdu)"),
+                              ("en", "Always English"), ("ur", "Always Urdu")],
+                          J.identity.get("reply_language") or "auto", lambda v: None)
+
+        def save_identity():
+            changed = J.identity.update(
+                assistant_name=e_name.get().strip() or "Fatima", app_name=e_app.get().strip() or "Uziym",
+                wake_names=e_wake.get().strip(), greeting=e_greet.get().strip(),
+                personality=pers.get("1.0", "end").strip(), response_style=style_var.get(),
+                reply_language=lang_var.get())
+            self.add("sys", "Saved: " + (", ".join(sorted(changed)) if changed else "no changes") + ".")
+        button(t, "Save identity", save_identity)
+
+        # ---- Voice
+        t = tab("Voice")
+        head(t, "English voice")
+        eng = radios(t, [("kokoro", "Kokoro - offline, on this laptop (default)"),
+                         ("groq", "Groq Orpheus - online, more natural (needs a one-time OK in your Groq account)")],
+                     settings.get("english_voice"), lambda v: settings.set("english_voice", v))
+        kv = J.identity.KOKORO_VOICES
+        kvar, _ = combo(t, "Kokoro voice", [f"{k}  -  {v}" for k, v in kv.items()],
+                        next((f"{k}  -  {v}" for k, v in kv.items() if k == J.identity.get("tts_voice")), ""))
+        gvar, _ = combo(t, "Groq voice", ["hannah", "autumn", "diana", "austin", "daniel", "troy"],
+                        settings.get("groq_tts_voice") or "hannah")
+        head(t, "Speaking speed")
+        speed = tk.DoubleVar(value=J.identity.speech_speed())
+        tk.Scale(t, from_=0.7, to=1.4, resolution=0.05, orient="horizontal", variable=speed, length=320,
+                 bg=BG, fg=TEXT, troughcolor=PANEL, highlightthickness=0, bd=0).pack(**pad)
+        head(t, "Urdu voice")
+        uv = J.identity.URDU_VOICES
+        uvar, _ = combo(t, "Urdu voice", [f"{k}  -  {v}" for k, v in uv.items()],
+                        next((f"{k}  -  {v}" for k, v in uv.items() if k == J.identity.get("urdu_voice")), ""))
+        pitch = tk.IntVar(value=int(re.sub(r"[^\d-]", "", J.identity.get("urdu_pitch") or "+32") or 0))
+        rate = tk.IntVar(value=int(re.sub(r"[^\d-]", "", J.identity.get("urdu_rate") or "+10") or 0))
+        for label, var, lo, hi in (("Urdu pitch (Hz)", pitch, -20, 60), ("Urdu speed (%)", rate, -30, 40)):
+            row = tk.Frame(t, bg=BG)
+            row.pack(fill="x", **pad)
+            tk.Label(row, text=label, fg=MUTED, bg=BG, font=SMALL, width=16, anchor="w").pack(side="left")
+            tk.Scale(row, from_=lo, to=hi, orient="horizontal", variable=var, length=260, bg=BG, fg=TEXT,
+                     troughcolor=PANEL, highlightthickness=0, bd=0).pack(side="left")
+
+        def save_voice():
+            settings.set("groq_tts_voice", gvar.get())
+            J.identity.update(tts_voice=kvar.get().split()[0] if kvar.get() else "bf_emma",
+                              speech_speed=f"{speed.get():.2f}", urdu_voice=uvar.get().split()[0] if uvar.get()
+                              else "ur-IN-GulNeural", urdu_pitch=f"{pitch.get():+d}Hz", urdu_rate=f"{rate.get():+d}%")
+            self.add("sys", "Voice settings saved.")
+        bar = tk.Frame(t, bg=BG)
+        bar.pack(fill="x", pady=10, **pad)
+        button(bar, "Save voice", save_voice, side="left")
+        button(bar, "Test English", lambda: (save_voice(), J.say(
+            f"Hello, I am {J.ASSISTANT_NAME}. This is how I sound.", show=False)), side="left")
+        button(bar, "Test Urdu", lambda: (save_voice(), J.say(
+            f"السلام علیکم، میں {J.ASSISTANT_NAME} ہوں۔ آپ کی کیا مدد کر سکتی ہوں؟", show=False)), side="left")
+
+        # ---- Listening
+        t = tab("Listening")
+        head(t, "Listening")
+        self.wake_var2 = check(t, f"Continuous listening: wake word “Hey {J.ASSISTANT_NAME}”", "wake_word",
+                               lambda v: (self.wake_var.set(v), self._wake_toggle()), value=self.wake_var.get())
+        check(t, "Conversation mode (listen for a follow-up without the wake word)", "conversation_mode",
+              lambda v: (self.conv_var.set(v), self._conv_toggle()), value=self.conv_var.get())
+        note(t, "Interrupt her any time: start talking, press Super+J, or Esc.")
+        head(t, "Devices")
+        devs = J.audio_devices()
+        mics = ["System default"] + [n for i, n, mi, mo in devs if mi > 0]
+        spks = ["System default"] + [n for i, n, mi, mo in devs if mo > 0]
+        mvar, _ = combo(t, "Microphone", mics, settings.get("mic_device") or "System default", 40)
+        svar, _ = combo(t, "Speaker", spks, settings.get("speaker_device") or "System default", 40)
+
+        def save_devices():
+            settings.set("mic_device", "" if mvar.get() == "System default" else mvar.get())
+            settings.set("speaker_device", "" if svar.get() == "System default" else svar.get())
+            J.apply_audio_devices()
+            self.add("sys", "Devices saved. The speaker changes now; the microphone after a restart of Uziym.")
+        button(t, "Save devices", save_devices)
+
+        # ---- Alerts
+        t = tab("Alerts")
+        head(t, "On her own")
+        check(t, f"Prayer alerts ({os.environ.get('PRAYER_ALERT_MINUTES', '10')} minutes before each prayer)",
+              "prayer_alerts")
+        check(t, "Morning briefing when the laptop starts (before noon)", "briefing_on_start")
+        check(t, "Battery warnings (20% and 10%)", "battery_alerts")
         method = (os.environ.get("PRAYER_METHOD") or "karachi").capitalize()
         asr = (os.environ.get("PRAYER_ASR") or "hanafi").capitalize()
-        info = (f"City: {os.environ.get('CITY', 'Lahore')}   ·   Prayer times: {method} method, {asr} Asr\n"
-                f"Main model: {J.GROQ_MODEL}   ·   Backup: {J.groq_llm.backup_model() or 'off'}\n"
+        note(t, f"City: {os.environ.get('CITY', 'Lahore')}  ·  Prayer times: {method} method, {asr} Asr. "
+                "Change them in ~/jarvis/jarvis.conf.")
+
+        # ---- Permissions
+        t = tab("Permissions")
+        head(t, "What she may do")
+        note(t, "Level 1, automatic: open apps, read system information, screenshots, media, read files.\n"
+                "Level 2, asks you (Yes / No): terminal commands, editing / moving files, installing packages, "
+                "system settings, submitting web forms.\n"
+                "Level 3, you must type “yes”: deleting files, shutdown / restart, closing programs by force, "
+                "anything outside the allowed folders.")
+        head(t, "Allowed folders")
+        note(t, ", ".join(str(d) for d in J.permissions.allowed_dirs()) +
+             "\n(ALLOWED_DIRS in jarvis.conf. Hidden folders and Uziym's own data always need level 3.)")
+        button(t, "Show recent decisions", lambda: self.add("sys", self._recent_actions()))
+
+        # ---- Appearance
+        t = tab("Appearance")
+        head(t, "Theme")
+        radios(t, [(k, k.capitalize()) for k in THEMES], J.identity.get("theme") or "midnight",
+               lambda v: (J.identity.update(theme=v), self.apply_theme(v)))
+
+        # ---- About
+        t = tab("About")
+        head(t, J.APP_NAME)
+        note(t, f"Main model: {J.GROQ_MODEL}  ·  Backup: {J.groq_llm.backup_model() or 'off'}\n"
                 "Shortcuts: Super+J talk / stop  ·  Super+Shift+J dictation on/off\n"
-                "Change the city, prayer method and more in ~/jarvis/jarvis.conf (see README).")
-        tk.Label(w, text=info, fg=MUTED, bg=BG, font=("Noto Sans", 9), justify="left", wraplength=480).pack(**pad)
+                "Everything is explained in ~/jarvis/README.md.")
         tk.Button(w, text="Close", command=w.destroy, font=SMALL, bg=BORDER, fg=TEXT, relief="flat", bd=0,
-                  padx=16, pady=5, activebackground=CYAN, cursor="hand2").pack(pady=14)
+                  padx=16, pady=5, activebackground=CYAN, cursor="hand2").pack(pady=10)
+
+    def _recent_actions(self):
+        try:
+            lines = (HOME / "data" / "actions.log").read_text().strip().splitlines()[-8:]
+        except Exception:
+            return "No permission decisions yet."
+        out = []
+        for ln in lines:
+            try:
+                d = __import__("json").loads(ln)
+                out.append(f"{d['time']}  L{d['level']}  {d['decision']}: {d['action']}")
+            except Exception:
+                pass
+        return "Recent decisions:\n" + "\n".join(out) if out else "No permission decisions yet."
+
+    # ------------------------------------------------ themes
+    def apply_theme(self, name):
+        global BG, PANEL, BORDER, CYAN
+        new = THEMES.get(name, THEMES["midnight"])
+        mapping = {BG.lower(): new["BG"], PANEL.lower(): new["PANEL"], BORDER.lower(): new["BORDER"],
+                   CYAN.lower(): new["CYAN"]}
+        BG, PANEL, BORDER, CYAN = new["BG"], new["PANEL"], new["BORDER"], new["CYAN"]
+        STATE_COLOR["Ready"] = CYAN
+
+        def walk(wdg):
+            for opt in ("bg", "fg", "activebackground", "activeforeground", "selectcolor", "highlightbackground",
+                        "insertbackground", "troughcolor"):
+                try:
+                    v = str(wdg.cget(opt)).lower()
+                except tk.TclError:
+                    continue
+                if v in mapping:
+                    try:
+                        wdg.configure({opt: mapping[v]})
+                    except tk.TclError:
+                        pass
+            for c in wdg.winfo_children():
+                walk(c)
+        walk(self.root)
+        for tag in self.chat.tag_names():
+            for opt in ("foreground", "background"):
+                v = str(self.chat.tag_cget(tag, opt)).lower()
+                if v in mapping:
+                    self.chat.tag_configure(tag, **{opt: mapping[v]})
+        self._blend_cache.clear()
+        self._style_ttk()
+
+    # ------------------------------------------------ permission dialog (permissions.py)
+    def confirm(self, title, detail, level):
+        """Called from any thread; shows the dialog on the Tk thread and waits for the answer."""
+        if threading.current_thread() is threading.main_thread():
+            return self._permission_dialog(title, detail, level)
+        box = {"ok": False, "ev": threading.Event()}
+        self.q.put(("perm", (title, detail, level, box)))
+        box["ev"].wait(300)
+        return box["ok"]
+
+    def _permission_dialog(self, title, detail, level):
+        if self.hidden or self.root.state() == "iconic":
+            self.show()
+        d = tk.Toplevel(self.root, bg=BG)
+        d.title(f"{J.ASSISTANT_NAME} needs permission")
+        d.transient(self.root)
+        color = AMBER if level < 3 else RED
+        tk.Label(d, text="Needs your OK" if level < 3 else "Needs explicit approval", fg=color, bg=BG,
+                 font=FONT_B).pack(anchor="w", padx=18, pady=(14, 2))
+        tk.Label(d, text=title[:1].upper() + title[1:], fg=TEXT, bg=BG, font=FONT, wraplength=520,
+                 justify="left").pack(anchor="w", padx=18)
+        if detail:
+            tx = tk.Text(d, height=min(12, max(3, str(detail).count("\n") + 2)), width=70, bg=PANEL, fg=TEXT,
+                         relief="flat", font=("DejaVu Sans Mono", 9), wrap="word")
+            tx.insert("1.0", str(detail))
+            tx.configure(state="disabled")
+            tx.pack(fill="both", expand=True, padx=18, pady=8)
+        res = {"ok": False}
+        e = None
+        if level >= 3:
+            tk.Label(d, text='Type "yes" to allow:', fg=MUTED, bg=BG, font=SMALL).pack(anchor="w", padx=18)
+            e = tk.Entry(d, bg=PANEL, fg=TEXT, insertbackground=TEXT, relief="flat", font=FONT)
+            e.pack(anchor="w", padx=18, ipady=4)
+            e.focus_set()
+
+        def allow():
+            if e is not None and e.get().strip().lower() != "yes":
+                e.configure(bg=self._b(PANEL, RED, 0.35))
+                return
+            res["ok"] = True
+            d.destroy()
+        row = tk.Frame(d, bg=BG)
+        row.pack(fill="x", padx=18, pady=12)
+        tk.Button(row, text="Allow", command=allow, font=FONT_B, bg=color, fg=BG, relief="flat", bd=0, padx=16,
+                  pady=5, cursor="hand2").pack(side="left")
+        tk.Button(row, text="Don't allow", command=d.destroy, font=SMALL, bg=PANEL, fg=TEXT, relief="flat", bd=0,
+                  padx=14, pady=5, cursor="hand2").pack(side="left", padx=10)
+        d.bind("<Escape>", lambda ev: d.destroy())
+        d.grab_set()
+        d.lift()
+        d.wait_window()
+        return res["ok"]
 
     # ------------------------------------------------ top-bar icon
     def start_tray(self):
@@ -640,12 +918,18 @@ class App:
                 elif kind == "error":
                     self.state = "Error"
                     self.add("sys", data)
-                elif kind == "confirm":
-                    msg, risk, box = data
-                    box["ok"] = messagebox.askyesno(f"{J.ASSISTANT_NAME} needs permission",
-                                                    f"{msg}\n\nRisk: {str(risk).upper()}. Allow?",
-                                                    icon="warning", parent=self.root)
-                    box["ev"].set()
+                elif kind == "perm":
+                    title, detail, level, box = data
+                    try:
+                        box["ok"] = self._permission_dialog(title, detail, level)
+                    finally:
+                        box["ev"].set()
+                elif kind == "identity":
+                    self.root.title(J.APP_NAME)
+                    self.title_lbl.configure(text=".".join(J.APP_NAME.upper()))
+                    self.name_lbl.configure(text=f"{J.ASSISTANT_NAME} · your Jarvis")
+                    self.opt_checks[0].configure(text=f"Wake word “Hey {J.ASSISTANT_NAME}”")
+                    self.tray_send(f"name {J.ASSISTANT_NAME}")
         except queue.Empty:
             pass
 

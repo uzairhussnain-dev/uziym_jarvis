@@ -351,10 +351,20 @@ These press keys in the window that's in front, usually your browser.
 | **Stop speaking** (Esc) | Interrupt her. |
 | **Clear** | Clear the chat. |
 
-**Settings window:**
-- **Switches:** wake word, conversation mode, prayer alerts, morning briefing, battery warnings.
-- **English voice:** Emma (offline) or Groq (online), and a **Test voice** button.
-- **Info:** shows your city, prayer method and models.
+**Settings window** (tabs):
+- **Identity:** name, app name, wake words, greeting, personality, answer length (short / normal / detailed), answer language (auto / English / Urdu). **Save identity** applies everything at once, with no restart: wake words, how she introduces herself, the window, the top-bar icon.
+- **Voice:** Kokoro or Groq English voice, which Kokoro voice (12 voices), speaking speed, Urdu voice, Urdu pitch and speed, with **Test English** / **Test Urdu**.
+- **Listening:** continuous listening (wake word), conversation mode, **microphone and speaker** choice. The speaker changes at once; the microphone after restarting Uziym.
+- **Alerts:** prayer alerts, morning briefing, battery warnings.
+- **Permissions:** the three safety levels, the allowed folders, and your recent decisions.
+- **Appearance:** themes Midnight, Ocean, Sakura and Emerald, applied live.
+
+**Permission levels.** Every risky action goes through `permissions.py`; the model can't skip it.
+- **Level 1, automatic:** open apps, read information, screenshots, media.
+- **Level 2, a Yes / No pop-up:** terminal commands, changing or moving files, installing packages, system settings, submitting forms.
+- **Level 3, you must type "yes":** deleting files, shutdown or restart, closing programs by force, anything outside `ALLOWED_DIRS` (default: your home folder; hidden folders and Uziym's own data always count as level 3).
+- **Log:** every decision is written to `data/actions.log`.
+
 - **Saved:** your choices are kept in `data/settings.json` and override `jarvis.conf`.
 
 **Top-bar icon:** an orb in the top-right corner, coloured like the window's orb. Its menu has: show/hide window, talk, start/stop dictation, wake word on/off, and quit.
@@ -429,6 +439,9 @@ All of these live in `~/jarvis/jarvis.conf`, which has no secrets. Restart Uziym
 | `BRIEFING_ON_START` | 1 | Morning briefing at the first start before noon. |
 | `BATTERY_ALERTS`, `BATTERY_WARN_LEVELS` | 1, 20,10 | Battery warnings. |
 | `TYPE_DELAY` | 2 | Seconds before "type …" starts typing. |
+| `PERSONALITY`, `RESPONSE_STYLE`, `REPLY_LANGUAGE` | friendly…, short, auto | Personality and answer style (also in Settings → Identity). |
+| `SPEECH_SPEED`, `THEME` | 1.0, midnight | Kokoro speed; window theme. |
+| `ALLOWED_DIRS` | ~ | Folders she may work in without level-3 approval. |
 | `DICTATION_PAUSE_SECONDS`, `DICTATION_TIMEOUT` | 0.9, 60 | Dictation. |
 
 **Personal data** is in `~/jarvis/data/`, which is never committed to git:
@@ -505,6 +518,10 @@ For the app-menu entry, copy `jarvis.desktop.example` to `~/.local/share/applica
 | `type_helper.py` | Types and presses keys through GNOME's Remote Desktop permission (keyboard only). |
 | `clip_helper.py` | Clipboard and selected text. |
 | `settings.py` | Settings changed in the window. |
+| `identity.py` | Name, wake words, personality, style, language, voices, speed, theme: one place, live updates. |
+| `permissions.py` | Safety levels 1–3, confirmation dialogs, `data/actions.log`. |
+| `tests/` | `venv/bin/python -m pytest tests` (runs on temporary data, never your real files). |
+| `docs/UPGRADE_PLAN.md` | Audit and phase plan for the big upgrade. |
 | `selftest.py` | `--check`. |
 
 ### Why there is a wrapper (`jarvis_groq.py`)
