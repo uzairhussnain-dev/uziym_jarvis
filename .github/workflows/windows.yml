@@ -19,9 +19,9 @@ jobs:
       UZIYM_HOME: ${{ github.workspace }}\ci_home
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}     # optional: enables the real-AI checks
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -51,12 +51,16 @@ jobs:
         run: python -m pytest -q tests --junitxml=pytest-report.xml
 
       - name: Real checks from source
+        id: smoke_src
+        continue-on-error: true
         run: python smoke_test.py smoke-source.json
 
       - name: Build Uziym.exe
         run: pyinstaller --noconfirm uziym.spec
 
       - name: Real checks on the packaged Uziym.exe
+        id: smoke_exe
+        continue-on-error: true
         shell: pwsh
         run: |
           $p = Start-Process dist\Uziym\Uziym.exe -ArgumentList "--selftest", "$pwd\smoke-exe.json" -Wait -PassThru
@@ -68,6 +72,22 @@ jobs:
         run: |
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DVersion=1.0.${{ github.run_number }} installer.iss
           Get-Item Output\Uziym-Setup.exe | Select-Object Name, Length
+
+      - name: Publish test reports (always, so failures can be read without logging in)
+        if: always()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: windows-ci-reports
+          name: Windows CI test reports (latest run)
+          prerelease: true
+          files: |
+            smoke-source.json
+            smoke-exe.json
+            pytest-report.xml
+
+      - name: Fail if a real check failed
+        if: steps.smoke_src.outcome == 'failure' || steps.smoke_exe.outcome == 'failure'
+        run: exit 1
 
       - name: Upload build
         if: always()

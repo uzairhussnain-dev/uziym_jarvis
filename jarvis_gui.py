@@ -793,9 +793,16 @@ class App:
             self.hide()
             if not getattr(self, "_told_tray", False):
                 self._told_tray = True
-                subprocess.Popen(["notify-send", "-a", "Uziym", "Uziym is still running",
-                                  f"{J.ASSISTANT_NAME} is in the top bar. Use its menu to show the window or quit."],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                msg = (f"{J.ASSISTANT_NAME} is in the {'tray' if paths.IS_WINDOWS else 'top bar'}. "
+                       "Use its menu to show the window or quit.")
+                try:
+                    if paths.IS_WINDOWS:
+                        J.W.notify(f"{J.APP_NAME} is still running", msg)
+                    else:
+                        subprocess.Popen(["notify-send", "-a", "Uziym", f"{J.APP_NAME} is still running", msg],
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except Exception:
+                    pass
         else:
             self.quit()
 

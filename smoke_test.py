@@ -17,7 +17,9 @@ import traceback
 def run(report_path=None):
     results = []
 
-    def check(name, fn, skip_if=None):
+    ci = os.environ.get("CI") == "true"
+
+    def check(name, fn, skip_if=None, needs_hw=False):
         t = time.time()
         try:
             if skip_if and skip_if():
@@ -28,6 +30,10 @@ def run(report_path=None):
                             "seconds": round(time.time() - t, 2)})
             return out
         except Exception as e:
+            if needs_hw and ci:                  # build machines have no sound card / real desktop
+                results.append({"check": name, "status": "skip",
+                                "detail": f"no audio device / desktop on the build machine: {e}"[:300]})
+                return None
             results.append({"check": name, "status": "FAIL", "detail": f"{type(e).__name__}: {e}"[:500],
                             "trace": traceback.format_exc()[-1500:]})
             return None
@@ -63,18 +69,18 @@ def run(report_path=None):
         check("win: clipboard round trip", lambda: _clip(W))
         check("win: Start menu apps", lambda: f"{len(W.list_apps())} apps")
         check("win: screen size", lambda: W.screen_size())
-        check("win: screenshot", lambda: _shot(W))
+        check("win: screenshot", lambda: _shot(W), needs_hw=True)
         check("win: open windows", lambda: f"{len(W.open_windows())} windows")
         check("win: key names", lambda: _expect(str(all(W._key(k) is not None for k in
                                                          ["ctrl", "alt", "shift", "super", "F5", "Page_Down",
                                                           "Return", "t", "equal", "BackSpace"])), "True"))
-        check("win: volume read", lambda: W.volume("get"))
+        check("win: volume read", lambda: W.volume("get"), needs_hw=True)
         check("win: battery", lambda: eng.pc_control.battery())
         check("win: system stats", lambda: eng.system_control.system_stats())
         check("win: keyring", lambda: _keyring())
         check("win: tray + hotkey libraries", lambda: (__import__("pystray"), __import__("pynput"),
                                                       __import__("winotify")) and "ok")
-        check("win: sounds", lambda: [W.play_sound(n) for n in ("ding",)] and "played")
+        check("win: sounds", lambda: [W.play_sound(n) for n in ("ding",)] and "played", needs_hw=True)
     return _finish(results, report_path)
 
 
