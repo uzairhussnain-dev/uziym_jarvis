@@ -15,7 +15,9 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-DATA = Path(__file__).resolve().parent / "data"
+import paths
+
+DATA = paths.DATA_DIR
 LISTS_FILE = DATA / "lists.json"
 MEM_FILE = DATA / "memory_facts.json"
 LISTENERS = []           # fn() - the window refreshes its Lists panel

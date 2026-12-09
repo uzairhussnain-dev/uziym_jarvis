@@ -23,7 +23,10 @@ import gi
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
 
-TOKEN_FILE = os.path.expanduser("~/jarvis/data/portal_token_pointer")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import paths  # noqa: E402
+
+TOKEN_FILE = str(paths.data("portal_token_pointer"))
 BUS = Gio.bus_get_sync(Gio.BusType.SESSION, None)
 NAME, PATH = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"
 RD, SC = "org.freedesktop.portal.RemoteDesktop", "org.freedesktop.portal.ScreenCast"

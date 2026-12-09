@@ -30,7 +30,9 @@ import psutil
 
 import pc_control
 
-HERE = Path(__file__).resolve().parent
+import paths
+
+HERE = paths.CODE
 
 
 def _args(a):
@@ -340,7 +342,7 @@ def clipboard_clear(a=None):
 
 # ================================================================ mouse
 POINTER = str(HERE / "pointer_helper.py")
-POINTER_TOKEN = HERE / "data" / "portal_token_pointer"
+POINTER_TOKEN = paths.data("portal_token_pointer")
 _STEP = {"left": (-1, 0), "right": (1, 0), "up": (0, -1), "down": (0, 1)}
 
 

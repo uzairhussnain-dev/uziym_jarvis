@@ -27,8 +27,10 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-HERE = Path(__file__).resolve().parent
-DATA = HERE / "data"
+import paths
+
+HERE = paths.CODE
+DATA = paths.DATA_DIR
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0"}
 _cache = {}
 _cache_lock = threading.Lock()
@@ -73,17 +75,28 @@ def _clock(dt):
 
 
 # ================================================================ cities
+NO_CITY = ("I don't know your city yet. Set it in Settings (or say for example: "
+           "'what's the weather in Karachi').")
+
+
 def home_city():
-    name = (os.environ.get("CITY") or "Lahore").strip()
+    """The user's city from the setup wizard / Settings, or None if not set yet."""
+    name = (os.environ.get("CITY") or "").strip()
+    if not name:
+        return None
     lat, lon = _f(os.environ.get("CITY_LAT")), _f(os.environ.get("CITY_LON"))
     tz = (os.environ.get("CITY_TZ") or "").strip()
     if lat is None or lon is None:
         g = geocode(name)
         if g:
             return g
-        lat, lon = 31.5204, 74.3587                   # Lahore
+        return None
     if not tz:
-        tz = "Asia/Karachi"
+        try:
+            from tzlocal import get_localzone_name
+            tz = get_localzone_name()
+        except Exception:
+            tz = "UTC"
     return {"name": name, "lat": lat, "lon": lon, "tz": tz}
 
 
@@ -100,7 +113,7 @@ def geocode(name):
         return cache[key]
     url = "https://geocoding-api.open-meteo.com/v1/search"
     res = None
-    for cc in ((os.environ.get("HOME_COUNTRY") or "PK").strip(), None):
+    for cc in ((os.environ.get("HOME_COUNTRY") or "").strip() or None, None):
         p = {"name": name.strip(), "count": 1, "language": "en", "format": "json"}
         if cc:
             p["countryCode"] = cc
@@ -126,7 +139,9 @@ def resolve_city(name=None):
         return home_city()
     name = re.sub(r"^(?:in|at|for)\s+", "", str(name).strip(), flags=re.I).strip(" ?.!")
     home = home_city()
-    if name.lower() in (home["name"].lower(), "here", "my city", "home"):
+    if home is None and name.lower() in ("here", "my city", "home"):
+        return None
+    if home and name.lower() in (home["name"].lower(), "here", "my city", "home"):
         return home
     return geocode(name)
 
@@ -209,7 +224,7 @@ def weather(a=None):
     q = a.get("city") or a.get("location") or a.get("place")
     c = resolve_city(q)
     if not c:
-        return f"I couldn't find a place called {q}."
+        return f"I couldn't find a place called {q}." if q else NO_CITY
     when = str(a.get("when") or a.get("day") or "now").lower()
     i = 2 if "after" in when else 1 if "tomorrow" in when else 0
     fc, aqi = _fetch_weather(c, want_aq=(i == 0))
@@ -241,6 +256,8 @@ def weather(a=None):
 def weather_short():
     """One or two sentences for the morning briefing."""
     c = home_city()
+    if c is None:
+        return ""
     fc, aqi = _fetch_weather(c)
     if not fc:
         return ""
@@ -352,6 +369,8 @@ def _adjustments():
 def prayer_times_for(day, c=None):
     """{prayer: aware datetime} for a date, using PRAYER_METHOD / PRAYER_ASR."""
     c = c or home_city()
+    if c is None:
+        raise ValueError("no city set")
     tz = ZoneInfo(c["tz"])
     method = (os.environ.get("PRAYER_METHOD") or "karachi").strip().lower()
     p = METHODS.get(method, METHODS["karachi"])
@@ -413,13 +432,14 @@ def prayer_times(a=None):
     which = ALIASES.get(which, which)
     c = resolve_city(a.get("city"))
     if not c:
-        return f"I couldn't find a place called {a.get('city')}."
+        return f"I couldn't find a place called {a.get('city')}." if a.get("city") else NO_CITY
     tz = ZoneInfo(c["tz"])
     now = datetime.now(tz)
     tomorrow = "tomorrow" in str(a.get("day") or a.get("when") or "").lower()
     day = now.date() + timedelta(days=1 if tomorrow else 0)
     times = prayer_times_for(day, c)
-    where = "" if c["name"].lower() == home_city()["name"].lower() else f" in {c['name']}"
+    home = home_city()
+    where = "" if home and c["name"].lower() == home["name"].lower() else f" in {c['name']}"
     if which == "next":
         k, t = _next_prayer(c, now)
         day_word = " tomorrow" if t.date() != now.date() else ""
@@ -464,8 +484,8 @@ def _prayer_loop():
         done = set()
     while True:
         try:
-            if settings.get_bool("prayer_alerts"):
-                c = home_city()
+            c = home_city() if settings.get_bool("prayer_alerts") else None
+            if c is not None:
                 now = datetime.now(ZoneInfo(c["tz"]))
                 mins = int(os.environ.get("PRAYER_ALERT_MINUTES", "10"))
                 which = [ALIASES.get(w.strip().lower(), w.strip().lower())
@@ -688,6 +708,11 @@ def currency(a=None):
     return f"{_num_text(amount)} {f_name} is about {_num_text(val)} {t_name} at today's rate."
 
 
+def settings_bool(key):
+    import settings
+    return settings.get_bool(key)
+
+
 # ================================================================ morning briefing
 def briefing(a=None):
     now = datetime.now()
@@ -703,6 +728,8 @@ def briefing(a=None):
         parts.append(w)
     try:
         c = home_city()
+        if c is None or not settings_bool("prayer_alerts"):
+            raise ValueError("no prayer times")
         tnow = datetime.now(ZoneInfo(c["tz"]))
         times = prayer_times_for(tnow.date(), c)
         left = [k for k in ("fajr", "dhuhr", "asr", "maghrib", "isha") if times[k] > tnow]
@@ -732,7 +759,7 @@ def briefing(a=None):
 
 # ================================================================ tools + direct phrases
 TOOLS = {
-    "weather": (weather, 'Weather + air quality. Args: {"city": "Lahore", "when": "now|tomorrow"} (city optional)'),
+    "weather": (weather, 'Weather + air quality. Args: {"city": "London", "when": "now|tomorrow"} (city optional)'),
     "prayer_times": (prayer_times, 'Prayer (namaz) times. Args: {"prayer": "fajr|dhuhr|asr|maghrib|isha|next|all", '
                                    '"day": "today|tomorrow"}'),
     "news": (news, 'News headlines. Args: {"topic": "top|pakistan|sport|business|world", "language": "en|ur"}'),

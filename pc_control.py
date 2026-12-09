@@ -44,8 +44,10 @@ ALIASES = {
     "calculator": "calculator", "calc": "calculator", "notepad": "text editor", "editor": "text editor",
     "settings": "settings", "control panel": "settings",
 }
-_HERE = Path(__file__).resolve().parent
-DATA = _HERE / "data"
+import paths
+
+_HERE = paths.CODE
+DATA = paths.DATA_DIR
 
 
 def _args(a):

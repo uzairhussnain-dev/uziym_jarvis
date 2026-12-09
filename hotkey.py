@@ -19,7 +19,10 @@ import sys
 from pathlib import Path
 
 HOME = Path(__file__).resolve().parent
-SOCK = HOME / "data" / "jarvis.sock"
+sys.path.insert(0, str(HOME))
+import paths  # noqa: E402
+
+SOCK = paths.data("jarvis.sock")
 SCHEMA = "org.gnome.settings-daemon.plugins.media-keys"
 BASE = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/"
 SHORTCUTS = {  # id: (name shown in Settings, command, key)

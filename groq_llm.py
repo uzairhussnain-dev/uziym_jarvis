@@ -28,14 +28,8 @@ _NET = {"ok": True, "checked": 0.0}
 
 # ---------------------------------------------------------------- key / models
 def key():
-    k = os.environ.get("GROQ_API_KEY", "").strip()
-    if not k:
-        try:
-            from dotenv import dotenv_values
-            k = (dotenv_values(Path(__file__).resolve().parent / ".env").get("GROQ_API_KEY") or "").strip()
-        except Exception:
-            k = ""
-    return k
+    import paths
+    return paths.get_key()
 
 
 def primary_model():

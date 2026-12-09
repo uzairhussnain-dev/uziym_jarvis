@@ -9,7 +9,9 @@ import os
 import threading
 from pathlib import Path
 
-FILE = Path(__file__).resolve().parent / "data" / "settings.json"
+import paths
+
+FILE = paths.data("settings.json")
 _lock = threading.Lock()
 
 # key: (jarvis.conf / environment variable, default)

@@ -33,17 +33,18 @@ sys.path.insert(0, str(HOME))
 from dotenv import dotenv_values  # noqa: E402
 
 # ---------------------------------------------------------------- config / secrets
-conf = {k: v for k, v in dotenv_values(HOME / "jarvis.conf").items() if v is not None}
-secrets = {k: v for k, v in dotenv_values(HOME / ".env").items() if v}
-for k, v in conf.items():
-    os.environ.setdefault(k, v)
-if secrets.get("GROQ_API_KEY"):
-    os.environ["GROQ_API_KEY"] = secrets["GROQ_API_KEY"]   # file wins over stale export
+import paths  # noqa: E402
+
+conf = paths.load_config()                       # defaults.conf + the user's jarvis.conf
+_k = paths.get_key()
+if _k:
+    os.environ["GROQ_API_KEY"] = _k
+DATA = paths.DATA_DIR
 
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
 if not GROQ_KEY:
-    sys.exit("GROQ_API_KEY not found. Put it in ~/jarvis/.env (see ~/jarvis/README.md).")
+    sys.exit("No Groq API key yet. Start the Uziym window: its setup wizard asks for your key.")
 
 argv = sys.argv[1:]
 WAKE = "--wake" in argv or os.environ.get("WAKE_WORD_ENABLED", "0") == "1"
@@ -151,7 +152,8 @@ def context_lines():
     """Date/time, city and remembered facts - added to every prompt (both agents)."""
     now = _dt.now().astimezone()
     extra = [f"Current local date and time: {now.strftime('%A %d %B %Y, %I:%M %p')} "
-             f"({os.environ.get('CITY_TZ') or 'local time'}). The user lives in {os.environ.get('CITY') or 'Lahore'}."]
+             f"({os.environ.get('CITY_TZ') or 'local time'})." + (f" The user lives in {os.environ['CITY']}."
+                                                    if os.environ.get("CITY") else "")]
     mb = lists_memory.prompt_block()
     if mb:
         extra.append(mb)
@@ -765,7 +767,7 @@ def _maybe_briefing():
         now = _dt.now()
         if not (4 <= now.hour < 12):
             return
-        f = HOME / "data" / "briefing.json"
+        f = DATA / "briefing.json"
         try:
             last = json.loads(f.read_text()).get("date")
         except Exception:
@@ -827,7 +829,7 @@ if not TEXT_ONLY:
 
     # Kokoro model location + espeak-ng fallback
     import voice.tts as vtts  # noqa: E402
-    kdir = HOME / "models" / "kokoro"
+    kdir = paths.KOKORO_DIR
     vtts.DEFAULT_MODEL_PATH = str(kdir / "kokoro-v1.0.int8.onnx")
     vtts.DEFAULT_VOICES_PATH = str(kdir / "voices-v1.0.bin")
     _orig_init = vp.VoicePipeline.__init__
@@ -1501,7 +1503,7 @@ if not TEXT_ONLY:
 
 
 # ---------------------------------------------------------------- hotkey / control socket
-CONTROL_SOCK = HOME / "data" / "jarvis.sock"
+CONTROL_SOCK = DATA / "jarvis.sock"
 
 
 def hotkey_talk():
@@ -1602,8 +1604,8 @@ def acquire_instance_lock():
     if os.environ.get("JARVIS_ALLOW_MULTI") == "1":
         return True
     import fcntl
-    (HOME / "data").mkdir(exist_ok=True)
-    fd = open(HOME / "data" / "jarvis.lock", "w")
+    DATA.mkdir(parents=True, exist_ok=True)
+    fd = open(DATA / "jarvis.lock", "w")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:

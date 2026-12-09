@@ -27,7 +27,9 @@ os.chdir(HOME)
 
 from dotenv import dotenv_values  # noqa: E402
 
-_conf = dotenv_values(HOME / "jarvis.conf")
+import paths  # noqa: E402
+
+_conf = paths.load_config()
 GUI_ARGS = sys.argv[1:]                         # e.g. --minimized (saved before we reset argv)
 import settings  # noqa: E402
 
@@ -669,7 +671,7 @@ class App:
         method = (os.environ.get("PRAYER_METHOD") or "karachi").capitalize()
         asr = (os.environ.get("PRAYER_ASR") or "hanafi").capitalize()
         note(t, f"City: {os.environ.get('CITY', 'Lahore')}  ·  Prayer times: {method} method, {asr} Asr. "
-                "Change them in ~/jarvis/jarvis.conf.")
+                f"Change them in {paths.CONF_FILE}.")
 
         # ---- Permissions
         t = tab("Permissions")
@@ -695,13 +697,13 @@ class App:
         head(t, J.APP_NAME)
         note(t, f"Main model: {J.GROQ_MODEL}  ·  Backup: {J.groq_llm.backup_model() or 'off'}\n"
                 "Shortcuts: Super+J talk / stop  ·  Super+Shift+J dictation on/off\n"
-                "Everything is explained in ~/jarvis/README.md.")
+                f"Settings file: {paths.CONF_FILE}\nData folder: {paths.DATA_DIR}")
         tk.Button(w, text="Close", command=w.destroy, font=SMALL, bg=BORDER, fg=TEXT, relief="flat", bd=0,
                   padx=16, pady=5, activebackground=CYAN, cursor="hand2").pack(pady=10)
 
     def _recent_actions(self):
         try:
-            lines = (HOME / "data" / "actions.log").read_text().strip().splitlines()[-8:]
+            lines = paths.data("actions.log").read_text().strip().splitlines()[-8:]
         except Exception:
             return "No permission decisions yet."
         out = []
@@ -1075,11 +1077,10 @@ def main():
         # launched from the app menu there is no terminal: show the error instead of vanishing
         import traceback
         err = traceback.format_exc()
-        (HOME / "data").mkdir(exist_ok=True)
-        (HOME / "data" / "gui-crash.log").write_text(err)
+        paths.data("gui-crash.log").write_text(err)
         root.withdraw()
         messagebox.showerror(f"{J.APP_NAME} failed to start",
-                             err.strip().splitlines()[-1] + "\n\nDetails: ~/jarvis/data/gui-crash.log")
+                             err.strip().splitlines()[-1] + f"\n\nDetails: {paths.data('gui-crash.log')}")
         os._exit(1)
     root.mainloop()
 

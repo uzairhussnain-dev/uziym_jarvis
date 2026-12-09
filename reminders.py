@@ -23,7 +23,9 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
-FILE = Path(__file__).resolve().parent / "data" / "reminders.json"
+import paths
+
+FILE = paths.data("reminders.json")
 SOUND = "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga"
 SPEAKER = [None]          # set by the voice pipeline: fn(text)
 LISTENERS = []            # GUI hooks: fn(text)

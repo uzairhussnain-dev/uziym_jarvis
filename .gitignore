@@ -14,3 +14,10 @@ models/
 # --- personal data written by jarvise (memory, logs, history) ---
 data/
 *.log
+
+# test runs
+tests/.uziym_test_home/
+.pytest_cache/
+
+# personal settings (each user gets their own from the setup wizard; defaults.conf is shipped)
+jarvis.conf

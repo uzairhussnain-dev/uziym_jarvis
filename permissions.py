@@ -20,7 +20,9 @@ from pathlib import Path
 
 AUTO, CONFIRM, EXPLICIT = 1, 2, 3
 NAMES = {AUTO: "automatic", CONFIRM: "needs your OK", EXPLICIT: "needs explicit approval"}
-LOG = Path(__file__).resolve().parent / "data" / "actions.log"
+import paths
+
+LOG = paths.data("actions.log")
 CONFIRMER = [None]      # fn(title: str, detail: str, level: int) -> bool   (set by the window)
 ANNOUNCER = [None]      # fn(text) - she says "I need your permission..." (set by the engine)
 _lock = threading.Lock()
@@ -83,7 +85,7 @@ def path_level(path, base=AUTO):
     inside = any(p == d or d in p.parents for d in allowed_dirs())
     hidden = any(part.startswith(".") for part in p.parts[len(Path.home().parts):]) if \
         Path.home() in p.parents else False
-    protected = str(p).startswith(str(Path(__file__).resolve().parent / "data")) or p.name == ".env"
+    protected = any(str(p).startswith(str(d)) for d in (paths.DATA_DIR, paths.CONFIG_DIR)) or p.name == ".env"
     if not inside or hidden or protected:
         return EXPLICIT
     return base
