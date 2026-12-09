@@ -38,6 +38,15 @@ def run(report_path=None):
                             "trace": traceback.format_exc()[-1500:]})
             return None
 
+    check("import numpy", lambda: __import__("numpy").__version__)
+    check("import soundfile / sounddevice", lambda: (__import__("soundfile").__version__,
+                                                     __import__("sounddevice").__version__))
+    check("import onnxruntime", lambda: __import__("onnxruntime").__version__)
+    check("import faster_whisper", lambda: __import__("faster_whisper").__version__)
+    check("import kokoro_onnx", lambda: __import__("kokoro_onnx") and "ok")
+    check("https: Open-Meteo raw", lambda: __import__("requests").get(
+        "https://api.open-meteo.com/v1/forecast", params={"latitude": 51.5, "longitude": -0.12,
+                                                          "current": "temperature_2m"}, timeout=20).status_code)
     import paths
     check("paths", lambda: f"config={paths.CONFIG_DIR} data={paths.DATA_DIR} models={paths.MODELS_DIR}")
     eng = check("import engine", lambda: __import__("engine"))
@@ -49,9 +58,14 @@ def run(report_path=None):
         check("instant: time", lambda: _expect(brain.answer("what time is it"), "It's"))
         check("instant: date", lambda: _expect(brain.answer("what's the date"), "Today is"))
         check("instant: battery", lambda: brain.answer("how much battery"))
-        check("instant: lists", lambda: _expect(brain.answer("add milk to my shopping list"), "milk"))
+        check("instant: lists", lambda: _expect(brain.answer(f"add item{int(time.time())} to my shopping list"),
+                                                  "added"))
         check("instant: reminder", lambda: _expect(brain.answer("remind me in 30 minutes to stretch"), "remind"))
-        check("network: weather (Open-Meteo)", lambda: _expect(eng.daily_info.weather({"city": "London"}), "degrees"))
+        check("network: weather (Open-Meteo)", lambda: _expect(eng.daily_info.weather({"city": "London"}), "degrees")
+              if True else None)
+        if eng.daily_info.LAST_ERROR[0]:
+            results.append({"check": "weather: last network error", "status": "info",
+                            "detail": eng.daily_info.LAST_ERROR[0]})
         check("network: currency", lambda: _expect(eng.daily_info.currency({"from": "USD", "to": "EUR"}), "euro"))
         check("prayer times (offline maths)", lambda: eng.daily_info.prayer_times({"city": "London"}))
         check("groq: agent answer", lambda: _expect(brain.answer("What is the capital of Japan? One word."), "Tokyo"),

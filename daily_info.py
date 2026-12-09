@@ -34,6 +34,7 @@ DATA = paths.DATA_DIR
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0"}
 _cache = {}
 _cache_lock = threading.Lock()
+LAST_ERROR = [""]          # last network error (shown by the self-test)
 
 
 def _args(a):
@@ -63,7 +64,8 @@ def _get(url, params=None, ttl=600, timeout=10, kind="json"):
         r = requests.get(url, params=params, headers=UA, timeout=timeout)
         r.raise_for_status()
         val = r.json() if kind == "json" else r.content
-    except Exception:
+    except Exception as e:
+        LAST_ERROR[0] = f"{url}: {type(e).__name__}: {e}"[:300]
         return None
     with _cache_lock:
         _cache[k] = (time.time(), val)
