@@ -32,6 +32,10 @@ import pc_control
 
 import paths
 
+WIN = paths.IS_WINDOWS
+if WIN:
+    import win_platform as W  # noqa: E402
+
 HERE = paths.CODE
 
 
@@ -72,6 +76,8 @@ def window(a):
     if act not in WINDOW_KEYS:
         return "Window actions: minimize, maximize, restore, close, switch, next or previous workspace."
     keys, reply = WINDOW_KEYS[act]
+    if WIN:
+        return reply if W.window(act) else "That window action isn't available on Windows."
     return reply if pc_control.keys(keys) else pc_control._NO_KEYS
 
 
@@ -93,6 +99,8 @@ def _safe(p):
         n = (p.name() or "").lower()
     except Exception:
         return False
+    if WIN:
+        return n.removesuffix(".exe") not in W.PROTECTED and not _is_us(p)
     if n in SAFE_GNOME_APPS:
         return not _is_us(p)
     return n not in PROTECTED and not n.startswith(PROTECTED_PREFIXES) and not _is_us(p)
@@ -111,8 +119,8 @@ def _find(name, exact=False):
         try:
             if p.info["pid"] == me or p.info["username"] != psutil.Process(me).username():
                 continue
-            n = (p.info["name"] or "").lower()
-            exe = os.path.basename((p.info["cmdline"] or [""])[0]).lower()
+            n = (p.info["name"] or "").lower().removesuffix(".exe")
+            exe = os.path.basename((p.info["cmdline"] or [""])[0]).lower().removesuffix(".exe")
             if q and (n == q or exe == q or (not exact and (n.startswith(q) or exe.startswith(q)))):
                 out.append(p)
         except (psutil.Error, IndexError):
@@ -219,6 +227,8 @@ def top_processes(a=None):
 def wifi(a):
     a = _args(a)
     act = str(a.get("action") or "status").lower()
+    if WIN:
+        return W.wifi(act, str(a.get("name") or ""))
     if act in ("on", "enable"):
         ok, out = _run(["nmcli", "radio", "wifi", "on"])
         return "Wi-Fi is on." if ok else f"I couldn't turn Wi-Fi on: {out[:100]}"
@@ -253,6 +263,9 @@ _REC = {"p": None, "file": None}
 
 def screen_record(a):
     act = str(_args(a).get("action") or "start").lower()
+    if WIN:
+        return ("Screen recording isn't built in on Windows yet. Press Windows+Alt+R to record with the "
+                "Xbox Game Bar, or Windows+Shift+S for a snip.")
     if act in ("stop", "end", "finish"):
         p = _REC["p"]
         if not p or p.poll() is not None:
@@ -291,6 +304,12 @@ def power(a):
             "log_out": ["gnome-session-quit", "--logout", "--no-prompt"]}
     if act not in cmds:
         return "Power actions: sleep, restart, shut down, log out."
+    if WIN:
+        norm = {"sleep": "suspend", "reboot": "restart", "shut_down": "shutdown", "power_off": "shutdown",
+                "log_out": "logout"}.get(act, act)
+        threading.Timer(3.0, lambda: W.power(norm)).start()
+        return {"suspend": "Going to sleep in a few seconds.", "restart": "Restarting in a few seconds.",
+                "logout": "Signing out in a few seconds."}.get(norm, "Shutting down in a few seconds. Goodbye!")
     threading.Timer(4.0, lambda: subprocess.Popen(cmds[act], stdout=subprocess.DEVNULL,
                                                   stderr=subprocess.DEVNULL)).start()
     return {"suspend": "Going to sleep in a few seconds.", "sleep": "Going to sleep in a few seconds.",
@@ -360,6 +379,10 @@ def _pointer(*args, timeout=150):
 def mouse(a):
     a = _args(a)
     act = str(a.get("action") or "click").lower().replace("-", "_").replace(" ", "_")
+    if WIN:
+        W.mouse(act if act != "left_click" else "click", a.get("x"), a.get("y"), a.get("direction"), a.get("amount"))
+        return {"double_click": "Double-clicked.", "scroll": "Scrolled.", "move": "Moved the mouse.",
+                "center": "Mouse is in the middle of the screen."}.get(act, "Clicked.")
     first = "" if POINTER_TOKEN.exists() else (" GNOME will ask once for permission (remote interaction / "
                                                 "screen sharing): click Share or Allow.")
     x, y = a.get("x"), a.get("y")

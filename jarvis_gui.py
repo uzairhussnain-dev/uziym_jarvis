@@ -35,9 +35,10 @@ import settings  # noqa: E402
 
 _saved = settings._load()
 WAKE_DEFAULT = str(_saved.get("wake_word", _conf.get("WAKE_WORD_ENABLED") or "1")).lower() in ("1", "true")
-os.environ["WAKE_WORD_ENABLED"] = "1"          # always start the mic listener; the window toggles it
-sys.argv = [str(HOME / "jarvis_groq.py")]       # voice mode
-import jarvis_groq as J  # noqa: E402  (applies all patches; does not start the CLI)
+J = None                                        # the engine module; imported in main() after the setup wizard
+TALK_KEY = "Ctrl+Alt+J" if paths.IS_WINDOWS else "Super+J"
+HOTKEYS = "Ctrl+Alt+J talk  ·  Ctrl+Alt+Shift+J dictation" if paths.IS_WINDOWS else \
+    "Super+J talk  ·  Super+Shift+J dictation"
 
 import tkinter as tk  # noqa: E402
 from tkinter import messagebox  # noqa: E402
@@ -72,10 +73,11 @@ STATE_COLOR = {"Starting": MUTED, "Ready": CYAN, "Listening": GREEN, "Transcribi
 TRAY_STATE = {"Starting": "starting", "Ready": "ready", "Listening": "listening", "Transcribing": "transcribing",
               "Thinking": "thinking", "Speaking": "speaking", "Dictation": "dictation", "Offline": "offline",
               "Error": "offline", "Wake off": "off"}
-FONT = ("Noto Sans", 11)
-FONT_B = ("Noto Sans", 11, "bold")
-FONT_UR = ("Noto Naskh Arabic", 15)
-SMALL = ("Noto Sans", 10)
+_F = "Segoe UI" if paths.IS_WINDOWS else "Noto Sans"
+FONT = (_F, 11)
+FONT_B = (_F, 11, "bold")
+FONT_UR = ("Segoe UI", 15) if paths.IS_WINDOWS else ("Noto Naskh Arabic", 15)
+SMALL = (_F, 10)
 
 
 def blend(c1, c2, f):
@@ -84,112 +86,12 @@ def blend(c1, c2, f):
     return "#" + "".join(f"{int(a[i] + (b[i] - a[i]) * f):02x}" for i in range(3))
 
 
-# ---------------------------------------------------------------- engine
-class Engine:
-    """Builds the jarvise components (same as main.run_jarvis) and answers questions."""
-
-    def __init__(self, ui_queue):
-        self.q = ui_queue
-        self.ready = False
-        self.busy = False
-        self.pipeline = None
-        self.jobs = queue.Queue()
-
-    def start(self):
-        threading.Thread(target=self._init, daemon=True).start()
-
-    def _init(self):
-        try:
-            from core.logger import setup_logging
-            from core.hardware import detect_hardware
-            from core.config import load_config
-            from brain.agent import ReActAgent
-            from brain.router import CommandRouter, RouteType
-            from brain.providers import create_cloud_provider
-            from brain.hitl import set_confirmation_callback
-            from memory import MemoryManager
-
-            setup_logging(verbose=False)
-            hw = detect_hardware()
-            self.config = load_config(hw.vram_total_mb)
-            self.RouteType = RouteType
-            llm = create_cloud_provider("groq", J.GROQ_KEY, J.GROQ_MODEL)
-            self.memory = MemoryManager(self.config)
-            tools = J.jmain.create_tools_registry()
-            self.agent = ReActAgent(llm_client=llm, tool_registry=tools)
-            self.router = CommandRouter(tool_registry=tools)
-            set_confirmation_callback(self._confirm)
-            self.q.put(("sys", "Loading voice…"))
-            try:
-                from voice.pipeline import VoicePipeline
-                self.pipeline = VoicePipeline(stt_model=self.config.stt_model, stt_device="cpu")
-                self.pipeline.on_transcription(lambda text, conf: self.submit(text, speak=True))
-                self.pipeline.start()
-            except Exception as e:
-                self.pipeline = None
-                self.q.put(("sys", f"Voice unavailable ({e}). Text chat still works."))
-            threading.Thread(target=self._worker, daemon=True).start()
-            self.ready = True
-            self.q.put(("ready", None))
-        except Exception as e:
-            self.q.put(("error", f"Startup failed: {e}"))
-
-    # HITL confirmation from a worker thread -> ask on the Tk thread and wait
-    def _confirm(self, message, risk_level="yellow"):
-        level = 3 if str(getattr(risk_level, "value", risk_level)).lower() == "red" else 2
-        return J.permissions.request(str(message), "", level)
-
-    def submit(self, text, speak):
-        text = (text or "").strip()
-        if text:
-            self.jobs.put((text, speak))
-
-    def _worker(self):
-        while True:
-            text, speak = self.jobs.get()
-            self.q.put(("user", text))
-            self.busy = True
-            try:
-                ctx = self.memory.format_context_for_prompt(text) if len(text.split()) > 4 else None
-                r = self.router.route(text)
-                if r.route_type == self.RouteType.DIRECT_TOOL:
-                    resp = self.router.execute_direct(r)
-                elif r.route_type == self.RouteType.CHAIN:
-                    resp = self.router.execute_chain(r, text)
-                else:
-                    resp = self.agent.run(text, memory_context=ctx)
-            except Exception as e:
-                resp = f"Sorry, something went wrong: {e}"
-            finally:
-                self.busy = False
-            resp = (resp or "").strip() or "Sorry, I didn't get an answer."
-            self.q.put(("jarvis", resp))
-            if speak and self.pipeline is not None:
-                self.pipeline.speak_streaming(resp)
-            try:
-                self.memory.save_conversation(text, resp)
-            except Exception:
-                pass
-
-    def toggle_talk(self):
-        if not self.pipeline:
-            return
-        if J.PTT.recording:
-            threading.Thread(target=J.PTT.release, daemon=True).start()
-        else:
-            threading.Thread(target=J.arm_listening, args=("button",), daemon=True).start()
-
-    def stop_speaking(self):
-        if self.pipeline:
-            threading.Thread(target=self.pipeline.stop_speaking, daemon=True).start()
-
-
 # ---------------------------------------------------------------- window
 class App:
     def __init__(self, root):
         self.root = root
         self.q = queue.Queue()
-        self.engine = Engine(self.q)
+        self.engine = J.Engine(self.q)
         self.state = "Starting"
         self.transcribing_until = 0.0
         self.phase = 0.0
@@ -221,18 +123,18 @@ class App:
         titles = tk.Frame(head, bg=BG)
         titles.pack(side="left", padx=14, fill="x", expand=True)
         self.title_lbl = tk.Label(titles, text=".".join(J.APP_NAME.upper()), fg=TEXT, bg=BG,
-                                  font=("Noto Sans", 22, "bold"))
+                                  font=(_F, 22, "bold"))
         self.title_lbl.pack(anchor="w")
         self.name_lbl = tk.Label(titles, text=f"{J.ASSISTANT_NAME} · your Jarvis", fg=MUTED, bg=BG, font=SMALL)
         self.name_lbl.pack(anchor="w")
         self.status = tk.Label(titles, text="Starting…", fg=MUTED, bg=BG, font=FONT, anchor="w", justify="left",
                                wraplength=480)
         self.status.pack(anchor="w", fill="x", pady=(4, 0))
-        self.sub = tk.Label(titles, text="", fg=MUTED, bg=BG, font=("Noto Sans", 9), anchor="w")
+        self.sub = tk.Label(titles, text="", fg=MUTED, bg=BG, font=(_F, 9), anchor="w")
         self.sub.pack(anchor="w")
         mf = tk.Frame(head, bg=BG)
         mf.pack(side="right", anchor="n", pady=(18, 0))
-        tk.Label(mf, text="mic", fg=MUTED, bg=BG, font=("Noto Sans", 9)).pack(side="left", padx=6)
+        tk.Label(mf, text="mic", fg=MUTED, bg=BG, font=(_F, 9)).pack(side="left", padx=6)
         self.meter = tk.Canvas(mf, width=110, height=10, bg=PANEL, highlightthickness=0)
         self.meter.pack(side="left")
 
@@ -244,8 +146,8 @@ class App:
         self._button(bar, "Settings", self.open_settings)
         self._button(bar, "Stop speaking", self.engine.stop_speaking)
         self._button(bar, "Clear", self.clear)
-        tk.Label(bar, text="Super+J talk  ·  Super+Shift+J dictation", fg=MUTED, bg=BG,
-                 font=("Noto Sans", 9)).pack(side="right")
+        tk.Label(bar, text=HOTKEYS, fg=MUTED, bg=BG,
+                 font=(_F, 9)).pack(side="right")
 
         # bottom rows are packed first (side=bottom) so they never get pushed off-screen
         opt = tk.Frame(root, bg=BG)
@@ -273,8 +175,8 @@ class App:
         self.chat.tag_configure("jar_l", foreground=CYAN, font=FONT_B, spacing1=10)
         self.chat.tag_configure("you", foreground=TEXT)
         self.chat.tag_configure("jar", foreground="#f8fafc")
-        self.chat.tag_configure("sys", foreground=MUTED, font=("Noto Sans", 10, "italic"))
-        self.chat.tag_configure("typed", foreground=VIOLET, font=("Noto Sans", 10))
+        self.chat.tag_configure("sys", foreground=MUTED, font=(_F, 10, "italic"))
+        self.chat.tag_configure("typed", foreground=VIOLET, font=(_F, 10))
         self.chat.tag_configure("urdu", font=FONT_UR, justify="right")
 
         # input row
@@ -285,7 +187,7 @@ class App:
         ef = tk.Frame(row, bg=BORDER, padx=1, pady=1)
         ef.pack(side="left", fill="x", expand=True, padx=10)
         self.entry = tk.Entry(ef, bg=PANEL, fg=TEXT, insertbackground=TEXT, relief="flat",
-                              font=("Noto Sans", 12))
+                              font=(_F, 12))
         self.entry.pack(fill="x", ipady=7, padx=8)
         self.entry.bind("<Return>", self.send)
         tk.Button(row, text="Send", command=self.send, font=FONT_B, bg=BORDER, fg=TEXT,
@@ -304,7 +206,7 @@ class App:
             cb = self._check(opt, text, var, cmd)
             cb.pack(side="left", padx=(0, 14))
             self.opt_checks.append(cb)
-        self.model_lbl = tk.Label(opt, text="", fg=MUTED, bg=BG, font=("Noto Sans", 9))
+        self.model_lbl = tk.Label(opt, text="", fg=MUTED, bg=BG, font=(_F, 9))
         self.model_lbl.pack(side="right")
 
         for seq in ("<F2>", "<Control-space>"):
@@ -440,9 +342,9 @@ class App:
             if name not in ("to-do", "shopping") and not items:
                 continue
             tk.Label(body, text=f"{name.capitalize()}  ({len(items)})", fg=CYAN, bg=PANEL,
-                     font=("Noto Sans", 10, "bold")).pack(anchor="w", pady=(8, 2), padx=4)
+                     font=(_F, 10, "bold")).pack(anchor="w", pady=(8, 2), padx=4)
             if not items:
-                tk.Label(body, text="empty", fg=MUTED, bg=PANEL, font=("Noto Sans", 9, "italic")).pack(anchor="w",
+                tk.Label(body, text="empty", fg=MUTED, bg=PANEL, font=(_F, 9, "italic")).pack(anchor="w",
                                                                                                     padx=8)
             for it in items:
                 var = tk.BooleanVar(value=False)
@@ -467,14 +369,14 @@ class App:
                 J.lists_memory.list_add({"list": self.list_choice.get(), "item": e.get().strip()})
         e.bind("<Return>", do_add)
         tk.Label(add, text="Type an item, press Enter. Tick an item when it's done.", fg=MUTED, bg=PANEL,
-                 font=("Noto Sans", 8), wraplength=220, justify="left").pack(anchor="w", pady=(4, 0))
+                 font=(_F, 8), wraplength=220, justify="left").pack(anchor="w", pady=(4, 0))
         n_facts = len(J.lists_memory.facts())
         mem = tk.Frame(p, bg=PANEL)
         mem.pack(fill="x", side="bottom", padx=12)
-        tk.Label(mem, text=f"Remembered facts: {n_facts}", fg=MUTED, bg=PANEL, font=("Noto Sans", 9)).pack(
+        tk.Label(mem, text=f"Remembered facts: {n_facts}", fg=MUTED, bg=PANEL, font=(_F, 9)).pack(
             side="left")
         if n_facts:
-            tk.Button(mem, text="show", font=("Noto Sans", 9), bg=PANEL, fg=CYAN, relief="flat", bd=0,
+            tk.Button(mem, text="show", font=(_F, 9), bg=PANEL, fg=CYAN, relief="flat", bd=0,
                       activebackground=PANEL, cursor="hand2",
                       command=lambda: self.add("jarvis", J.lists_memory.list_memories())).pack(side="left", padx=6)
 
@@ -519,7 +421,7 @@ class App:
             tk.Label(parent, text=text, fg=TEXT, bg=BG, font=FONT_B).pack(pady=(12, 2), **pad)
 
         def note(parent, text):
-            tk.Label(parent, text=text, fg=MUTED, bg=BG, font=("Noto Sans", 9), justify="left",
+            tk.Label(parent, text=text, fg=MUTED, bg=BG, font=(_F, 9), justify="left",
                      wraplength=560).pack(**pad)
 
         def entry(parent, label, value, width=40):
@@ -646,7 +548,7 @@ class App:
                                lambda v: (self.wake_var.set(v), self._wake_toggle()), value=self.wake_var.get())
         check(t, "Conversation mode (listen for a follow-up without the wake word)", "conversation_mode",
               lambda v: (self.conv_var.set(v), self._conv_toggle()), value=self.conv_var.get())
-        note(t, "Interrupt her any time: start talking, press Super+J, or Esc.")
+        note(t, f"Interrupt her any time: start talking, press {TALK_KEY}, or Esc.")
         head(t, "Devices")
         devs = J.audio_devices()
         mics = ["System default"] + [n for i, n, mi, mo in devs if mi > 0]
@@ -696,7 +598,7 @@ class App:
         t = tab("About")
         head(t, J.APP_NAME)
         note(t, f"Main model: {J.GROQ_MODEL}  ·  Backup: {J.groq_llm.backup_model() or 'off'}\n"
-                "Shortcuts: Super+J talk / stop  ·  Super+Shift+J dictation on/off\n"
+                f"Shortcuts: {HOTKEYS}\n"
                 f"Settings file: {paths.CONF_FILE}\nData folder: {paths.DATA_DIR}")
         tk.Button(w, text="Close", command=w.destroy, font=SMALL, bg=BORDER, fg=TEXT, relief="flat", bd=0,
                   padx=16, pady=5, activebackground=CYAN, cursor="hand2").pack(pady=10)
@@ -802,6 +704,8 @@ class App:
 
     # ------------------------------------------------ top-bar icon
     def start_tray(self):
+        if paths.IS_WINDOWS:
+            return self._start_win_tray()
         try:
             out = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path",
                                   "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.NameHasOwner",
@@ -816,12 +720,42 @@ class App:
         except Exception:
             self.tray = None
 
+    def _start_win_tray(self):
+        """Windows notification-area icon (pystray) with the same menu as on Linux."""
+        try:
+            import pystray
+            from PIL import Image
+        except Exception:
+            self.tray = None
+            return
+        put = lambda ev: (lambda icon, item: self.q.put(("tray", ev)))  # noqa: E731
+        menu = pystray.Menu(pystray.MenuItem("Show / hide window", put("show"), default=True),
+                            pystray.MenuItem(f"Talk now  ({TALK_KEY})", put("talk")),
+                            pystray.MenuItem("Start / stop dictation", put("dictate")),
+                            pystray.MenuItem("Wake word on / off", put("wake")),
+                            pystray.Menu.SEPARATOR, pystray.MenuItem(f"Quit {J.APP_NAME}", put("quit")))
+        icon = pystray.Icon("Uziym", Image.open(paths.CODE / "assets" / "uziym.png"), J.APP_NAME, menu)
+        threading.Thread(target=icon.run, daemon=True, name="tray").start()
+
+        class _T:                                   # same interface as the Linux helper process
+            def poll(self_inner):
+                return None
+
+            def terminate(self_inner):
+                icon.stop()
+        self.tray = _T()
+        self._win_icon = icon
+
     def _tray_reader(self):
         for line in self.tray.stdout:
             if line.strip():
                 self.q.put(("tray", line.strip()))
 
     def tray_send(self, msg):
+        if getattr(self, "_win_icon", None) is not None:
+            if msg.startswith("state "):
+                self._win_icon.title = f"{J.APP_NAME} ({J.ASSISTANT_NAME}): {msg[6:]}"
+            return
         if self.tray is not None and self.tray.poll() is None:
             try:
                 self.tray.stdin.write(msg + "\n")
@@ -930,7 +864,7 @@ class App:
                     self.show()
                 elif kind == "ready":
                     self.state = "Ready"
-                    hint = (f"Say “Hey {J.ASSISTANT_NAME}”, press Super+J, click Talk (F2), or type below."
+                    hint = (f"Say “Hey {J.ASSISTANT_NAME}”, press {TALK_KEY}, click Talk (F2), or type below."
                             if self.engine.pipeline else "Type your question below.")
                     self.add("sys", "Ready. " + hint)
                     if self.engine.pipeline and J.GREETING:
@@ -973,12 +907,12 @@ class App:
             else:
                 self.state = "Ready"
         label = {"Starting": "Starting…",
-                 "Ready": f"Ready. Say “Hey {J.ASSISTANT_NAME}” or press Super+J.",
-                 "Wake off": "Ready (wake word off). Press Super+J or click Talk.",
+                 "Ready": f"Ready. Say “Hey {J.ASSISTANT_NAME}” or press {TALK_KEY}.",
+                 "Wake off": f"Ready (wake word off). Press {TALK_KEY} or click Talk.",
                  "Listening": ("Listening for a follow-up… (just keep talking)" if self.listen_source == "follow-up"
                                else "Listening… (stops when you stop talking)"),
                  "Transcribing": "Understanding…", "Thinking": "Thinking…",
-                 "Speaking": "Speaking… (Esc or Super+J to stop)",
+                 "Speaking": f"Speaking… (Esc or {TALK_KEY} to stop)",
                  "Dictation": "Dictation on: speak and I'll type into the window you clicked. "
                               "Say “stop typing” to finish.",
                  "Offline": "Offline: I can still do time, prayer times, volume, apps, reminders and lists.",
@@ -1055,20 +989,33 @@ class App:
 
 
 def main():
+    global J
+    if "--selftest" in GUI_ARGS:                 # used by the Windows build to test the packaged app
+        import smoke_test
+        i = GUI_ARGS.index("--selftest")
+        rep = smoke_test.run(GUI_ARGS[i + 1] if len(GUI_ARGS) > i + 1 else None)
+        os._exit(0 if rep["ok"] else 1)
     root = tk.Tk()
+    root.withdraw()
+    if not paths.setup_done() or "--setup" in GUI_ARGS:
+        import setup_wizard
+        if not setup_wizard.run(root):
+            os._exit(0)
+        paths.load_config(override=True)
+    import engine as J_mod
+    J = J_mod
     if not J.acquire_instance_lock():
-        root.withdraw()
         try:                                   # bring the running Uziym's window to the front
-            import hotkey
-            if "shown" in hotkey.send("show"):
+            if "shown" in J.send_control("show"):
                 os._exit(0)
         except Exception:
             pass
         messagebox.showinfo(f"{J.APP_NAME} is already running",
-                            f"{J.APP_NAME} ({J.ASSISTANT_NAME}) is already running (it starts at login).\n\n"
-                            "Find it in the top bar, the dock or with Alt+Tab.")
+                            f"{J.APP_NAME} ({J.ASSISTANT_NAME}) is already running.\n\n"
+                            "Find it in the tray / top bar or the taskbar.")
         os._exit(0)
     J.start_background()
+    root.deiconify()
     try:
         app = App(root)
         if "--minimized" in GUI_ARGS:
@@ -1079,7 +1026,7 @@ def main():
         err = traceback.format_exc()
         paths.data("gui-crash.log").write_text(err)
         root.withdraw()
-        messagebox.showerror(f"{J.APP_NAME} failed to start",
+        messagebox.showerror("Uziym failed to start",
                              err.strip().splitlines()[-1] + f"\n\nDetails: {paths.data('gui-crash.log')}")
         os._exit(1)
     root.mainloop()

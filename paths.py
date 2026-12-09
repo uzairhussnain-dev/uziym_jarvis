@@ -29,7 +29,7 @@ def _dirs():
     forced = os.environ.get("UZIYM_HOME")
     if forced:
         base = Path(forced).expanduser()
-        return base, base / "data", base / "models", True
+        return base, base / "data", base / "models", False        # portable / test folder
     if not FROZEN and (SOURCE_DIR / "jarvis.conf").exists():
         return SOURCE_DIR, SOURCE_DIR / "data", SOURCE_DIR / "models", True        # legacy checkout
     if IS_WINDOWS:

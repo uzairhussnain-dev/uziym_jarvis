@@ -4,6 +4,47 @@
 
 She greets you with *"Hello, I am Fatima, your Jarvis."* Names, greeting and wake words are set in `jarvis.conf` (`APP_NAME`, `ASSISTANT_NAME`, `GREETING`, `WAKE_NAMES`).
 
+## Install on Windows (for anyone)
+
+1. **Download `Uziym-Setup.exe`** from this repository's **Releases** page: the release called "Uziym for Windows (latest build)".
+2. **Run it.** It installs for your user only, with no admin rights needed, and adds **Uziym** to the Start menu.
+3. **The setup wizard opens on first start** and asks for everything Uziym needs:
+   - **Your own free Groq API key.** Get it at [console.groq.com/keys](https://console.groq.com/keys). The wizard checks it with Groq before continuing, then stores it in the **Windows Credential Manager**. It's never written to a file or uploaded.
+   - **Your assistant:** name, wake word ("Hey <name>"), English voice, answer language (auto / English / Urdu).
+   - **Your city:** looked up online. It's used for the weather and (optionally) prayer times, with the calculation method suggested for your country.
+   - **Microphone and speaker,** with a live mic test and a test tone.
+   - **The voice download** (~200 MB, once).
+   - **Start at login** and the keyboard shortcuts.
+4. **Talk:** say *"Hey <name>"*, press **Ctrl+Alt+J** (Ctrl+Alt+Shift+J for dictation), or type in the window. Uziym lives in the **notification area** (tray) next to the clock.
+
+**Where Windows keeps Uziym's files:**
+- **Settings:** `%APPDATA%\Uziym\jarvis.conf`
+- **Your data** (reminders, lists, memory): `%LOCALAPPDATA%\Uziym\data`
+- **Voice models:** `%LOCALAPPDATA%\Uziym\models`
+- **Run setup again:** Start menu → **Uziym setup (run again)**.
+
+**How the installer is made.** It's built and tested automatically on a real Windows machine by GitHub Actions ([`.github/workflows/windows.yml`](.github/workflows/windows.yml)) on every push. The release includes the test reports `smoke-exe.json` and `smoke-source.json`. Every check is real:
+- the engine and router
+- the voice is synthesised, and the offline recogniser hears it back
+- clipboard, Start-menu apps, screenshots, windows, battery, keyring
+- a real Groq answer, if the repository has a `GROQ_API_KEY` secret
+
+**What differs on Windows:**
+- **Shortcuts:** Ctrl+Alt+J instead of Super+J.
+- **Typing Urdu:** typed directly, with no clipboard step.
+- **Windows can be listed** by name.
+- **Wi-Fi on/off, Bluetooth and Focus assist** open the matching Windows Settings page. Windows doesn't let apps switch them without admin rights.
+- **Screen recording:** use Win+Alt+R (Xbox Game Bar).
+- **Not available on Windows:** the "Hey Jarvis" extra model, and screen reading (Phase 7, Linux first).
+
+**Building it yourself:**
+```powershell
+py -3.12 -m pip install -r requirements-windows.txt pyinstaller
+pyinstaller uziym.spec                    # -> dist\Uziym\Uziym.exe
+iscc installer.iss                        # -> Output\Uziym-Setup.exe (Inno Setup 6)
+dist\Uziym\Uziym.exe --selftest report.json
+```
+
 ## Contents
 
 1. [Start and stop](#1-start-and-stop)
@@ -560,6 +601,11 @@ For the app-menu entry, copy `jarvis.desktop.example` to `~/.local/share/applica
 | `agent/` | The agent: `intent.py` (tool groups, multi-step?), `planner.py`, `executor.py` (tool loop, permissions, retries), `tools.py` (schemas, groups, levels). |
 | `system_control.py` | Windows, workspaces, closing / force-stopping programs, CPU / RAM / disk, processes, Wi-Fi, screen recording, power, clipboard history, mouse. |
 | `pointer_helper.py`, `recorder_helper.py` | Mouse via the GNOME portals; screen recording via GNOME's recorder (system python3-gi). |
+| `engine.py` | The app's engine (Windows + Linux, no jarvise): voice in/out, one mic stream, router, agent, dictation, hotkeys, single instance. |
+| `paths.py`, `defaults.conf` | Per-user folders and private key storage; neutral defaults shipped with the app. |
+| `setup_wizard.py` | First-run setup (key, name, city, mic, downloads, start-up). |
+| `win_platform.py` | Windows versions of typing, keys, mouse, volume, brightness, clipboard, windows, Wi-Fi, power, tray / hotkeys, autostart. |
+| `smoke_test.py`, `uziym.spec`, `installer.iss`, `requirements-*.txt` | Real self-test, PyInstaller recipe, Windows installer, dependencies. |
 | `tests/` | `venv/bin/python -m pytest tests` (runs on temporary data, never your real files). |
 | `docs/UPGRADE_PLAN.md` | Audit and phase plan for the big upgrade. |
 | `selftest.py` | `--check`. |

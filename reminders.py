@@ -14,6 +14,7 @@ Tools:  set_reminder {"message": "call Ali", "in_minutes": 20}  or  {"at": "5:30
         cancel_reminder {"which": "all" | "<words from the reminder>" | "<number>"}
 """
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -420,6 +421,12 @@ def _unit(u):
 # ---------------------------------------------------------------- announcing (shared)
 def play_sound(path):
     """Play a sound file (PipeWire / PulseAudio / libcanberra). Blocks until done (max 10 s)."""
+    if paths.IS_WINDOWS:
+        import win_platform as W
+        name = os.path.basename(str(path)).split(".")[0]
+        W.play_sound({"alarm-clock-elapsed": "alarm", "complete": "chime", "bell": "ding",
+                      "dialog-warning": "warning"}.get(name, name))
+        return
     for player in ("pw-play", "paplay", "canberra-gtk-play"):
         exe = shutil.which(player)
         if exe:
@@ -434,7 +441,10 @@ def play_sound(path):
 def announce(title, body="", spoken="", sound=SOUND, urgency="critical", icon="alarm-symbolic"):
     """Desktop notification + sound + spoken text + window message. Used by reminders,
     prayer alerts and battery warnings."""
-    if shutil.which("notify-send"):
+    if paths.IS_WINDOWS:
+        import win_platform as W
+        W.notify(title, body or spoken, urgency == "critical")
+    elif shutil.which("notify-send"):
         subprocess.Popen(["notify-send", "-u", urgency, "-a", "Uziym", "-i", icon, title, body or spoken],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if sound:

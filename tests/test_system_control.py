@@ -8,6 +8,10 @@ import pytest
 import permissions as P
 import system_control as S
 from agent.tools import level_for
+import pytest  # noqa: E402
+import sys as _sys  # noqa: E402
+
+linux_only = pytest.mark.skipif(not _sys.platform.startswith('linux'), reason='Linux / GNOME only')
 
 
 @pytest.mark.parametrize("text,tool,arg", [
@@ -57,10 +61,12 @@ def test_real_stats():
     assert "Top by memory" in S.top_processes({"by": "memory"})
 
 
+@linux_only
 def test_real_wifi_status():
     assert S.wifi({"action": "status"}).startswith("Wi-Fi is")
 
 
+@linux_only
 def test_real_close_and_kill_dummy(tmp_path):
     """Only touches dummy programs started here, under a unique name."""
     import shutil
@@ -76,6 +82,7 @@ def test_real_close_and_kill_dummy(tmp_path):
     assert out.startswith("Stopped") and q.wait(5) is not None
 
 
+@linux_only
 def test_real_screen_recording():
     assert S.screen_record({"action": "start"}).startswith("Recording")
     time.sleep(2)

@@ -46,6 +46,10 @@ ALIASES = {
 }
 import paths
 
+WIN = paths.IS_WINDOWS
+if WIN:
+    import win_platform as W  # noqa: E402
+
 _HERE = paths.CODE
 DATA = paths.DATA_DIR
 
@@ -67,7 +71,17 @@ def _run(cmd, timeout=5):
         return False, str(e)
 
 
+def open_url(url):
+    """Open a URL / file / folder with the user's default app."""
+    if WIN:
+        return W.open_uri(str(url))
+    subprocess.Popen(["xdg-open", str(url)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
 def _open_path(path):
+    if WIN:
+        return W.open_uri(str(path))
     exe = shutil.which("gio")
     cmd = [exe, "open", str(path)] if exe else ["xdg-open", str(path)]
     subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -100,8 +114,15 @@ def open_app(a):
     if not q:
         return "Which app should I open?"
     asked, q = q, ALIASES.get(q, q)
-    best, score = None, 0
-    for did, name, generic, kw in _apps():
+    if WIN:
+        found = W.launch_app(asked)
+        if found:
+            return f"Opening {found}."
+        best = None
+    else:
+        best = None
+    score = 0
+    for did, name, generic, kw in ([] if WIN else _apps()):
         n, g, k, i = name.lower(), generic.lower(), kw.lower(), did.lower()
         s = (100 if n == q else 80 if n.startswith(q) else 60 if q in n else
              50 if q in i else 40 if q in g else 30 if q in k else 0)
@@ -134,8 +155,7 @@ def open_website(a):
             url = "https://www.google.com/search?q=" + quote_plus(url)
         else:
             url = "https://" + url
-    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
+    open_url(url)
     return f"Opening {url}."
 
 
@@ -150,6 +170,8 @@ def volume(a):
     a = _args(a)
     act = str(a.get("action", "")).lower()
     lvl = _level(a)
+    if WIN:
+        return W.volume(act, lvl)
     sink = "@DEFAULT_AUDIO_SINK@"
     if act in ("mute", "off"):
         _run(["wpctl", "set-mute", sink, "1"]); return "Muted."
@@ -181,6 +203,8 @@ def brightness(a):
     a = _args(a)
     act = str(a.get("action", "")).lower()
     lvl = _level(a)
+    if WIN:
+        return W.brightness(act, lvl)
     cur = _get_brightness()
     if cur is None or cur < 0:
         return "I can't control the screen brightness on this display."
@@ -194,6 +218,8 @@ def brightness(a):
 
 def media(a):
     act = str(_args(a).get("action", "play_pause")).lower().replace(" ", "_").replace("-", "_")
+    if WIN:
+        return W.media({"skip": "next", "back": "previous", "toggle": "play_pause"}.get(act, act))
     method = {"play_pause": "PlayPause", "play": "Play", "pause": "Pause", "toggle": "PlayPause",
               "next": "Next", "skip": "Next", "previous": "Previous", "back": "Previous",
               "stop": "Stop"}.get(act, "PlayPause")
@@ -229,8 +255,7 @@ def play_youtube(a):
             title = t.group(1).encode().decode("unicode_escape", "ignore") if t else None
     except Exception:
         pass
-    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
+    open_url(url)
     return f"Playing {title} on YouTube." if title else f"Opening YouTube results for {q}."
 
 
@@ -250,6 +275,9 @@ def copy_text(a):
     text = str(_args(a).get("text") or _args(a).get("name") or "").strip()
     if not text:
         return "What should I type?"
+    if WIN:
+        W.set_clipboard(text)
+        return "Copied. Press Ctrl+V where you want it."
     try:                                   # replace any previous clipboard helper
         old = int(_CLIP_PID.read_text())
         os.kill(old, 15)
@@ -273,6 +301,8 @@ HELPER = str(_HERE / "type_helper.py")
 
 
 def _can_type():
+    if WIN:
+        return True
     return (DATA / "portal_token").exists() and Path("/usr/bin/python3").exists()
 
 
@@ -283,6 +313,9 @@ def is_latin(text):
 def _type_now(text):
     """Type immediately (no delay) into the focused window. Urdu goes via clipboard + Ctrl+V."""
     text = plain(text)
+    if WIN:
+        W.type_text(text)
+        return
     if is_latin(text):
         subprocess.run(["/usr/bin/python3", HELPER, text], timeout=120,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -311,6 +344,9 @@ def type_text(a):
 
 def keys(combos, delay=0.15):
     """Press key combos in the focused window. Returns True if the helper succeeded."""
+    if WIN:
+        time.sleep(delay)
+        return W.keys(combos)
     if not _can_type():
         return False
     time.sleep(delay)
@@ -404,6 +440,13 @@ def press_keys(a):
 
 # ================================================================ battery
 def _battery_info():
+    if WIN or not Path("/sys/class/power_supply").exists():
+        import psutil
+        b = psutil.sensors_battery()
+        if b is None:
+            return None
+        status = "Full" if b.power_plugged and b.percent >= 99 else "Charging" if b.power_plugged else "Discharging"
+        return int(round(b.percent)), status, "psutil"
     for d in sorted(Path("/sys/class/power_supply").glob("BAT*")):
         try:
             cap = int((d / "capacity").read_text().strip())
@@ -431,7 +474,14 @@ def battery(a=None):
         return "I can't find a battery on this computer."
     cap, status, name = info
     est = ""
-    ok, out = _run(["upower", "-i", f"/org/freedesktop/UPower/devices/battery_{name}"])
+    if name == "psutil":
+        import psutil
+        b = psutil.sensors_battery()
+        out = ""
+        if b and b.secsleft and b.secsleft > 0 and not b.power_plugged:
+            est = f", about {_dur(b.secsleft / 3600)} left"
+    else:
+        ok, out = _run(["upower", "-i", f"/org/freedesktop/UPower/devices/battery_{name}"])
     m = re.search(r"time to (empty|full):\s+([\d.]+)\s+(\w+)", out or "")
     if m:
         val = float(m.group(2))
@@ -536,6 +586,8 @@ def bluetooth(a):
     a = _args(a)
     act = str(a.get("action") or "status").lower().replace(" ", "_")
     q = str(a.get("device") or a.get("name") or "")
+    if WIN:
+        return W.bluetooth(act, q)
     if act in ("on", "enable", "turn_on", "start"):
         return "Bluetooth is on." if _bt_on() else "I couldn't turn Bluetooth on."
     if act in ("off", "disable", "turn_off"):
@@ -574,6 +626,8 @@ _FOLDERS = {"downloads": "DOWNLOAD", "download": "DOWNLOAD", "documents": "DOCUM
 
 
 def _xdg(key):
+    if WIN:
+        return W.known_folder(key)
     if key == "HOME":
         return Path.home()
     if key == "SCREENSHOTS":
@@ -732,6 +786,9 @@ def find_file(a):
 def screenshot(a=None):
     a = _args(a)
     win = "window" in str(a.get("what") or a.get("type") or "").lower()
+    if WIN:
+        f = W.screenshot(window_only=win)
+        return f"Screenshot saved in Pictures, Screenshots: {f.name}."
     shots = _xdg("SCREENSHOTS") or Path.home() / "Pictures" / "Screenshots"
     before = set(os.listdir(shots)) if shots.exists() else set()
     if not keys(["alt+Print" if win else "shift+Print"], delay=0.3):
@@ -745,6 +802,8 @@ def screenshot(a=None):
 
 def do_not_disturb(a=None):
     act = str(_args(a).get("action") or "on").lower()
+    if WIN:
+        return W.do_not_disturb(act)
     key = ["org.gnome.desktop.notifications", "show-banners"]
     if act in ("on", "enable", "start", "true"):
         _run(["gsettings", "set", *key, "false"])
@@ -844,8 +903,7 @@ def whatsapp(a):
         return f"I don't have {to}'s number yet. Say: save contact {to.title()}, then the number."
     from urllib.parse import quote
     url = f"https://web.whatsapp.com/send?phone={num}" + (f"&text={quote(msg)}" if msg else "")
-    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
+    open_url(url)
     if msg:
         return f"Opening WhatsApp with your message to {name}. Check it, then press Enter to send."
     return f"Opening your WhatsApp chat with {name}."
@@ -854,6 +912,8 @@ def whatsapp(a):
 # ================================================================ selected text
 def get_selection():
     """Highlighted text anywhere (falls back to the copied text)."""
+    if WIN:
+        return W.get_selection()
     try:
         p = subprocess.run([sys.executable, str(_HERE / "clip_helper.py"), "--get"], capture_output=True,
                            timeout=6)
@@ -943,6 +1003,8 @@ TOOLS = {
 
 
 def lock_screen(a=None):
+    if WIN:
+        return "Locking the screen." if W.lock_screen() else "I couldn't lock the screen."
     ok, _ = _run(["loginctl", "lock-session"])
     return "Locking the screen." if ok else "I couldn't lock the screen."
 

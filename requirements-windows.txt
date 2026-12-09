@@ -1,0 +1,27 @@
+# Uziym for Windows (Python 3.12). Slim: no torch / jarvise.
+requests>=2.31
+python-dotenv>=1.0
+numpy>=1.26,<3
+soundfile>=0.12
+sounddevice==0.5.6
+webrtcvad-wheels>=2.0.14
+faster-whisper==1.2.1
+kokoro-onnx==0.4.9
+onnxruntime>=1.20
+edge-tts==7.3.1
+psutil>=5.9
+pillow>=10
+pypdf>=4
+python-docx>=1.1
+arabic-reshaper>=3.0
+python-bidi>=0.4
+tzdata
+tzlocal>=5
+duckduckgo-search>=6
+keyring>=24
+pynput>=1.7.7
+pystray>=0.19
+pycaw>=20240316
+comtypes>=1.4
+screen-brightness-control>=0.23
+winotify>=1.1

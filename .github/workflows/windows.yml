@@ -1,0 +1,97 @@
+# Builds and tests the Windows app on a real Windows machine, then publishes Uziym-Setup.exe
+# on the repository's Releases page ("windows-latest" release).
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
+      UZIYM_HOME: ${{ github.workspace }}\ci_home
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}     # optional: enables the real-AI checks
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-windows.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-windows.txt pyinstaller==6.11.1 pytest
+
+      - name: Cache voice models
+        uses: actions/cache@v4
+        with:
+          path: ci_home\models
+          key: models-kokoro-v1-tinyen
+
+      - name: Download voice models (the same files the setup wizard downloads)
+        shell: pwsh
+        run: |
+          $k = "ci_home\models\kokoro"; New-Item -ItemType Directory -Force $k | Out-Null
+          foreach ($f in "kokoro-v1.0.int8.onnx","voices-v1.0.bin") {
+            if (!(Test-Path "$k\$f")) { Invoke-WebRequest "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/$f" -OutFile "$k\$f" }
+          }
+          python -c "from faster_whisper import download_model; download_model('tiny.en', cache_dir=r'ci_home\models\whisper')"
+
+      - name: Unit tests
+        run: python -m pytest -q tests --junitxml=pytest-report.xml
+
+      - name: Real checks from source
+        run: python smoke_test.py smoke-source.json
+
+      - name: Build Uziym.exe
+        run: pyinstaller --noconfirm uziym.spec
+
+      - name: Real checks on the packaged Uziym.exe
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\Uziym\Uziym.exe -ArgumentList "--selftest", "$pwd\smoke-exe.json" -Wait -PassThru
+          Get-Content smoke-exe.json
+          if ($p.ExitCode -ne 0) { throw "packaged self-test failed ($($p.ExitCode))" }
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DVersion=1.0.${{ github.run_number }} installer.iss
+          Get-Item Output\Uziym-Setup.exe | Select-Object Name, Length
+
+      - name: Upload build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uziym-windows
+          path: |
+            Output/Uziym-Setup.exe
+            smoke-*.json
+            pytest-report.xml
+
+      - name: Publish release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: windows-latest
+          name: Uziym for Windows (latest build)
+          prerelease: true
+          files: |
+            Output/Uziym-Setup.exe
+            smoke-source.json
+            smoke-exe.json
+          body: |
+            Download **Uziym-Setup.exe**, run it (no admin rights needed), and follow the setup wizard:
+            it asks for your own free Groq API key (console.groq.com/keys), your assistant's name, city,
+            microphone, and downloads the voice (~200 MB).
+            Built and tested automatically on Windows (see smoke-exe.json for the checks).
