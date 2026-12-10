@@ -30,7 +30,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements-windows.txt pyinstaller==6.11.1 pytest
+          pip install -r requirements-windows.txt "pyinstaller>=6.16" "pyinstaller-hooks-contrib>=2025.9" pytest
 
       - name: Cache voice models
         uses: actions/cache@v4

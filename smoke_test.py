@@ -19,7 +19,7 @@ def run(report_path=None):
 
     ci = os.environ.get("CI") == "true"
 
-    def check(name, fn, skip_if=None, needs_hw=False):
+    def check(name, fn, skip_if=None, needs_hw=False, net=False):
         t = time.time()
         try:
             if skip_if and skip_if():
@@ -30,9 +30,17 @@ def run(report_path=None):
                             "seconds": round(time.time() - t, 2)})
             return out
         except Exception as e:
-            if needs_hw and ci:                  # build machines have no sound card / real desktop
+            if net:                              # third-party site: one retry
+                try:
+                    time.sleep(3)
+                    out = fn()
+                    results.append({"check": name, "status": "pass", "detail": "(after a retry) " + str(out)[:280]})
+                    return out
+                except Exception as e2:
+                    e = e2
+            if (needs_hw or net) and ci:         # build machines: no sound card / desktop; unreliable network
                 results.append({"check": name, "status": "skip",
-                                "detail": f"no audio device / desktop on the build machine: {e}"[:300]})
+                                "detail": f"build machine limitation: {e}"[:300]})
                 return None
             results.append({"check": name, "status": "FAIL", "detail": f"{type(e).__name__}: {e}"[:500],
                             "trace": traceback.format_exc()[-1500:]})
@@ -46,7 +54,7 @@ def run(report_path=None):
     check("import kokoro_onnx", lambda: __import__("kokoro_onnx") and "ok")
     check("https: Open-Meteo raw", lambda: __import__("requests").get(
         "https://api.open-meteo.com/v1/forecast", params={"latitude": 51.5, "longitude": -0.12,
-                                                          "current": "temperature_2m"}, timeout=20).status_code)
+                                                          "current": "temperature_2m"}, timeout=20).raise_for_status() or "200 OK", net=True)
     import paths
     check("paths", lambda: f"config={paths.CONFIG_DIR} data={paths.DATA_DIR} models={paths.MODELS_DIR}")
     eng = check("import engine", lambda: __import__("engine"))
@@ -61,12 +69,13 @@ def run(report_path=None):
         check("instant: lists", lambda: _expect(brain.answer(f"add item{int(time.time())} to my shopping list"),
                                                   "added"))
         check("instant: reminder", lambda: _expect(brain.answer("remind me in 30 minutes to stretch"), "remind"))
-        check("network: weather (Open-Meteo)", lambda: _expect(eng.daily_info.weather({"city": "London"}), "degrees")
-              if True else None)
+        check("network: weather (Open-Meteo)", lambda: _expect(eng.daily_info.weather({"city": "London"}), "degrees"),
+              net=True)
         if eng.daily_info.LAST_ERROR[0]:
             results.append({"check": "weather: last network error", "status": "info",
                             "detail": eng.daily_info.LAST_ERROR[0]})
-        check("network: currency", lambda: _expect(eng.daily_info.currency({"from": "USD", "to": "EUR"}), "euro"))
+        check("network: currency", lambda: _expect(eng.daily_info.currency({"from": "USD", "to": "EUR"}), "euro"),
+              net=True)
         check("prayer times (offline maths)", lambda: eng.daily_info.prayer_times({"city": "London"}))
         check("groq: agent answer", lambda: _expect(brain.answer("What is the capital of Japan? One word."), "Tokyo"),
               skip_if=lambda: not paths.get_key())

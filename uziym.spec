@@ -3,7 +3,7 @@
 from PyInstaller.utils.hooks import collect_all
 
 datas, binaries, hidden = [("assets", "assets"), ("defaults.conf", ".")], [], []
-for pkg in ["faster_whisper", "ctranslate2", "kokoro_onnx", "espeakng_loader", "phonemizer", "onnxruntime",
+for pkg in ["numpy", "faster_whisper", "ctranslate2", "kokoro_onnx", "espeakng_loader", "phonemizer", "onnxruntime",
             "language_tags", "segments", "edge_tts", "pystray", "pynput", "pycaw", "comtypes", "winotify",
             "screen_brightness_control", "_sounddevice_data", "sounddevice", "tzdata", "av", "tokenizers",
             "arabic_reshaper", "bidi", "duckduckgo_search", "keyring", "certifi", "webrtcvad", "huggingface_hub",
@@ -16,7 +16,7 @@ for pkg in ["faster_whisper", "ctranslate2", "kokoro_onnx", "espeakng_loader", "
     except Exception as e:                       # package not installed: report, keep going
         print(f"collect_all({pkg}) skipped: {e}")
 
-hidden += ["engine", "setup_wizard", "win_platform", "smoke_test", "agent", "agent.tools", "agent.intent",
+hidden += ["numpy._core._exceptions", "numpy._core._multiarray_umath", "engine", "setup_wizard", "win_platform", "smoke_test", "agent", "agent.tools", "agent.intent",
            "agent.planner", "agent.executor", "keyring.backends.Windows", "pynput.keyboard._win32",
            "pynput.mouse._win32", "pystray._win32", "tkinter", "tkinter.ttk", "tkinter.messagebox"]
 
